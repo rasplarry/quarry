@@ -1,4 +1,6 @@
 // @ts-nocheck
+import { valueText, sameValue, parseCellInput, rowsForExport, rowMatches, parseCsvRows } from "./grid-values";
+import { splitSqlStatements, statementAtCursor } from "./sql-statements";
 
 const storageKeys = {
   connections: "local-db-studio:connections",
@@ -6,7 +8,9 @@ const storageKeys = {
   history: "local-db-studio:history",
   favorites: "local-db-studio:favorites",
   favoriteFolders: "local-db-studio:favorite-folders",
-  tableFilters: "local-db-studio:table-filters"
+  tableFilters: "local-db-studio:table-filters",
+  drafts: "local-db-studio:sql-drafts:v1",
+  layout: "local-db-studio:layout:v1"
 };
 
 const icons = {
@@ -321,7 +325,6 @@ const state = {
   dragSelection: null,
   tableTabs: [],
   activeTableTabId: null,
-  sortLoading: null,
   dataRefreshLoading: null,
   rowInspectorTimer: null,
   openConnectionMenuId: null,
@@ -350,7 +353,10 @@ const state = {
   connectionLoadToken: null,
   resultSets: [],
   activeResultIndex: 0,
-  pendingEdits: []
+  pendingEdits: [],
+  mutationBusy: false,
+  closedSqlTabs: [],
+  inspectorOpen: false
 };
 
 const connectionTimeoutMs = 30000;
@@ -366,7 +372,8 @@ function load(key, fallback) {
 }
 
 function save(key, value) {
-  localStorage.setItem(key, JSON.stringify(value));
+  try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+  catch { showToast("Local storage is full or unavailable. Export your work before closing Quarry.", "error"); return false; }
 }
 
 function uid() {
@@ -548,9 +555,12 @@ function connectionForTab(tab) {
 }
 
 function saveActiveConnectionTabState() {
+  saveActiveTabState();
+  persistSqlDrafts();
   const tab = activeConnectionTab();
   if (!tab) return;
   saveActiveSqlTab();
+  tab.workspaceMode = workspaceMode();
   tab.sqlTabs = state.sqlTabs;
   tab.activeSqlTabId = state.activeSqlTabId;
   tab.sqlTabSequence = state.sqlTabSequence;
@@ -621,6 +631,7 @@ function clearConnectionWorkspace() {
   updateActiveDatabaseLabel();
   renderSchemaSelect();
   renderSqlTabs();
+  updateQueryControls();
   renderSqlAutocompleteGhost();
   syncActiveSqlResultState();
   renderSqlGenerationReview();
@@ -660,12 +671,16 @@ function getOrCreateConnectionTab(connectionId) {
       sqlTabSequence: 1
     };
     tab.activeSqlTabId = tab.sqlTabs[0].id;
+    restoreSqlDrafts(tab);
     state.connectionTabs.push(tab);
   }
   return tab;
 }
 
 function restoreConnectionTab(tab) {
+  if (!canLeaveStructure()) return;
+  state.connectionLoadToken = null;
+  state.dataRefreshLoading = null;
   const connection = state.connections.find((item) => item.id === tab.connectionId);
   state.activeConnectionTabId = tab.id;
   state.activeConnectionId = tab.connectionId;
@@ -719,7 +734,9 @@ function restoreConnectionTab(tab) {
   if (state.currentTable?.fields?.length) {
     renderDataGrid(state.currentTable, true);
     renderStructure(state.currentTableInfo);
-    showDataMode();
+    if (tab.workspaceMode === "sql") showSqlMode();
+    else if (tab.workspaceMode === "structure") showStructureMode();
+    else showDataMode();
   } else {
     $("#dataGrid").innerHTML = "";
     renderStructure();
@@ -728,6 +745,10 @@ function restoreConnectionTab(tab) {
 }
 
 function closeConnectionTab(tabId) {
+  saveActiveConnectionTabState();
+  persistSqlDrafts();
+  const closing = state.connectionTabs.find((tab) => tab.id === tabId);
+  if (!canLeaveStructure() || closing?.tableTabs?.some((tab) => tab.pendingEdits?.length) || closing?.pendingObjectDeletes?.length || closing?.sqlTabs?.some((tab) => tab.running || tab.generating)) { showToast("Save or discard changes and finish queries before closing this connection.", "error"); return; }
   const index = state.connectionTabs.findIndex((tab) => tab.id === tabId);
   if (index < 0) return;
   state.connectionTabs.splice(index, 1);
@@ -775,6 +796,9 @@ function renderConnectionTabs() {
     title.textContent = connectionTabTitle(tab);
     const close = document.createElement("span");
     close.className = "connection-tab-close";
+    close.setAttribute("role", "button"); close.tabIndex = 0;
+    close.setAttribute("aria-label", `Close ${tab.title || "tab"}`);
+    close.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); close.click(); } });
     close.textContent = "x";
     close.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -839,6 +863,7 @@ function nextSqlTabTitle() {
 }
 
 function createSqlTab(sql = "", title = null) {
+  queueMicrotask(persistSqlDrafts);
   saveActiveSqlTab();
   const tab = {
     id: uid(),
@@ -868,6 +893,7 @@ function createSqlTab(sql = "", title = null) {
 }
 
 function activateSqlTab(id) {
+  queueMicrotask(persistSqlDrafts);
   saveActiveSqlTab();
   const tab = state.sqlTabs.find((item) => item.id === id);
   if (!tab) return;
@@ -887,6 +913,13 @@ function activateSqlTab(id) {
 }
 
 function closeSqlTab(id) {
+  saveActiveSqlTab();
+  const closing = state.sqlTabs.find((tab) => tab.id === id);
+  if (!closing) return;
+  if (closing.running || closing.generating) { showToast("Wait for the query or SQL generation before closing this tab.", "error"); return; }
+  if (closing.sql.trim()) state.closedSqlTabs.push({ scope: draftScope(), tab: { sql: closing.sql, title: closing.title } });
+  state.closedSqlTabs = state.closedSqlTabs.slice(-20);
+  queueMicrotask(persistSqlDrafts);
   closeSqlTabMenu();
   if (state.sqlTabs.length <= 1) {
     const only = state.sqlTabs[0];
@@ -996,6 +1029,7 @@ function renderSqlTabs() {
   const bar = $("#sqlTabBar");
   if (!bar) return;
   if (!state.activeSqlTabId) state.activeSqlTabId = state.sqlTabs[0]?.id || null;
+  updateQueryControls();
   const renameFocusId = state.renamingSqlTabId;
   bar.innerHTML = "";
   for (const tab of state.sqlTabs) {
@@ -1032,6 +1066,9 @@ function renderSqlTabs() {
     }
     const close = document.createElement("span");
     close.className = "sql-tab-close";
+    close.setAttribute("role", "button"); close.tabIndex = 0;
+    close.setAttribute("aria-label", `Close ${tab.title || "tab"}`);
+    close.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); close.click(); } });
     close.textContent = "x";
     close.addEventListener("click", (event) => {
       event.stopPropagation();
@@ -1164,6 +1201,13 @@ function syncTableInfoCacheFromCatalog() {
 
 function resetActiveDatabaseWorkspace() {
   const connection = activeConnection();
+  state.sqlTabs = [defaultSqlTab("", "SQL 1")];
+  state.activeSqlTabId = state.sqlTabs[0].id;
+  state.sqlTabSequence = 1;
+  $("#sqlEditor").value = "";
+  syncSqlTabsToActiveConnectionTab();
+  renderSqlTabs();
+  renderSqlGenerationReview();
   state.schemas = [];
   state.catalog = load(catalogKey(connection), { hash: "", tables: {}, customTypes: [] });
   state.selectedSchema = null;
@@ -1354,20 +1398,16 @@ function formatLogTime(value) {
 }
 
 function appendQueryMessage(entry, options = {}) {
-  const item = {
-    id: uid(),
-    createdAt: Date.now(),
-    status: entry.status || "ok",
-    source: entry.source || "SQL",
-    sql: entry.sql || "",
-    elapsedMs: entry.elapsedMs ?? null,
-    rowCount: entry.rowCount ?? null,
-    error: entry.error || "",
-    connection: activeConnection()?.name || "Disconnected"
-  };
-  state.queryMessages = [...state.queryMessages, item].slice(-200);
-  if (!$(".results-pane")?.hidden && activeSqlTab()?.resultView === "message") renderResults();
-  saveActiveConnectionTabState();
+  const owner = options.owner || activeConnectionTab();
+  const item = { id: uid(), createdAt: Date.now(), status: entry.status || "ok", source: entry.source || "SQL", sql: entry.sql || "", elapsedMs: entry.elapsedMs ?? null, rowCount: entry.rowCount ?? null, error: entry.error || "", connection: connectionForTab(owner || {})?.name || "Disconnected" };
+  const tab = options.targetSqlTab;
+  if (tab) tab.messages = [...(tab.messages || []), item].slice(-200);
+  if (owner && owner !== activeConnectionTab()) owner.queryMessages = [...(owner.queryMessages || []), item].slice(-200);
+  else {
+    state.queryMessages = [...state.queryMessages, item].slice(-200);
+    if (owner) owner.queryMessages = state.queryMessages;
+  }
+  if (owner === activeConnectionTab() && activeSqlTab()?.resultView === "message") renderResults();
   return item;
 }
 
@@ -1477,6 +1517,7 @@ async function writeClipboard(textValue) {
 
 async function withButtonLoading(button, task) {
   if (!button) return task();
+  if (button.classList.contains("loading")) return;
   const html = button.innerHTML;
   const disabled = button.disabled;
   button.disabled = true;
@@ -1518,7 +1559,7 @@ function normalizeSqlText(sql) {
 }
 
 function favoriteKey(sql) {
-  return normalizeSqlText(sql).replace(/\s+/g, " ").toLowerCase();
+  return normalizeSqlText(sql);
 }
 
 function favoriteConnectionMeta(connection = activeConnection()) {
@@ -1541,18 +1582,18 @@ function favoriteConnectionMeta(connection = activeConnection()) {
 }
 
 function favoriteScopeKey(meta = favoriteConnectionMeta()) {
-  return meta.connectionId || "__no_connection__";
+  return JSON.stringify([meta.connectionId || "__no_connection__", meta.database || ""]);
 }
 
-function scopedFavoriteKey(sql, connectionId = activeConnection()?.id || null) {
+function scopedFavoriteKey(sql, connectionId = activeConnection()?.id || null, database = activeConnection()?.database || "") {
   const key = favoriteKey(sql);
-  return key ? `${connectionId || "__no_connection__"}:${key}` : "";
+  return key ? JSON.stringify([connectionId || "__no_connection__", database, key]) : "";
 }
 
-function favoriteForSql(sql, connectionId = activeConnection()?.id || null) {
-  const key = scopedFavoriteKey(sql, connectionId);
+function favoriteForSql(sql, connectionId = activeConnection()?.id || null, database = activeConnection()?.database || "") {
+  const key = scopedFavoriteKey(sql, connectionId, database);
   if (!key) return null;
-  return state.favorites.find((item) => scopedFavoriteKey(item.sql, item.connectionId || null) === key) || null;
+  return state.favorites.find((item) => scopedFavoriteKey(item.sql, item.connectionId || null, item.database || "") === key) || null;
 }
 
 function saveFavorites() {
@@ -1567,7 +1608,9 @@ function addFavorite(sql, title = "", meta = favoriteConnectionMeta()) {
     showToast("No SQL to favorite.", "error");
     return null;
   }
-  const existing = favoriteForSql(trimmed, meta.connectionId || null);
+  state.favoriteFolders[favoriteScopeKey(meta)] = false;
+  save(storageKeys.favoriteFolders, state.favoriteFolders);
+  const existing = favoriteForSql(trimmed, meta.connectionId || null, meta.database || "");
   if (existing) {
     existing.updatedAt = Date.now();
     existing.title = title || existing.title;
@@ -1606,7 +1649,7 @@ function renameFavorite(id) {
 }
 
 function toggleFavorite(sql, title = "", meta = favoriteConnectionMeta()) {
-  const existing = favoriteForSql(sql, meta.connectionId || null);
+  const existing = favoriteForSql(sql, meta.connectionId || null, meta.database || "");
   if (existing) {
     removeFavorite(existing.id);
     return null;
@@ -1633,50 +1676,7 @@ function rowsToCsv(fields, rows) {
   ].join("\n");
 }
 
-function parseCsv(textValue) {
-  const rows = [];
-  let row = [];
-  let cell = "";
-  let inQuotes = false;
-
-  for (let index = 0; index < textValue.length; index += 1) {
-    const char = textValue[index];
-    const next = textValue[index + 1];
-    if (inQuotes) {
-      if (char === '"' && next === '"') {
-        cell += '"';
-        index += 1;
-      } else if (char === '"') {
-        inQuotes = false;
-      } else {
-        cell += char;
-      }
-      continue;
-    }
-    if (char === '"') {
-      inQuotes = true;
-    } else if (char === ",") {
-      row.push(cell);
-      cell = "";
-    } else if (char === "\n") {
-      row.push(cell);
-      rows.push(row);
-      row = [];
-      cell = "";
-    } else if (char !== "\r") {
-      cell += char;
-    }
-  }
-  row.push(cell);
-  rows.push(row);
-
-  const nonEmptyRows = rows.filter((csvRow) => csvRow.some((value) => value.trim() !== ""));
-  if (nonEmptyRows.length < 2) return [];
-  const headers = nonEmptyRows[0].map((value) => value.trim()).filter(Boolean);
-  return nonEmptyRows.slice(1).map((csvRow) => Object.fromEntries(
-    headers.map((header, index) => [header, csvRow[index] ?? ""])
-  ));
-}
+function parseCsv(textValue) { return parseCsvRows(textValue); }
 
 function parseJsonRows(textValue) {
   const parsed = JSON.parse(textValue);
@@ -1685,18 +1685,9 @@ function parseJsonRows(textValue) {
   throw new Error("JSON import expects an array of objects or an object with a rows array.");
 }
 
-function fullValue(value) {
-  if (value === null || value === undefined) return "NULL";
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === "object") return JSON.stringify(value, null, 2);
-  return String(value);
-}
+function fullValue(value) { return valueText(value); }
 
-function cellValue(value) {
-  if (value === null || value === undefined) return "NULL";
-  if (typeof value === "object") return JSON.stringify(value);
-  return String(value);
-}
+function cellValue(value) { return valueText(value, false); }
 
 function editValue(value) {
   if (value === null || value === undefined) return "";
@@ -1819,29 +1810,28 @@ function enumOptionsForColumn(columnName) {
 }
 
 function recordCellEdit({ row, rowIndex, rowKey, pkValues, column, value }) {
+  if (state.mutationBusy) return;
+  rememberOriginalRow(row);
+  const original = originalRows.get(row);
   row[column] = value;
-  const insertChange = state.pendingEdits.find((change) => change.action === "insert" && change.rowKey === rowKey);
-  if (insertChange) {
-    insertChange.values[column] = value;
-  } else {
-    state.pendingEdits.push({ action: "update", rowIndex, rowKey, pkValues, column, value });
+  const insert = state.pendingEdits.find((change) => change.action === "insert" && change.rowKey === rowKey);
+  if (insert) insert.values[column] = value;
+  else {
+    state.pendingEdits = state.pendingEdits.filter((change) => !(change.rowKey === rowKey && change.column === column));
+    if (!sameValue(original[column], value)) {
+      state.pendingEdits.push({ action: "update", rowIndex, rowKey, pkValues: rowPkValues(row), column, value, originalValue: original[column] });
+    }
   }
   const tab = activeTableTab();
   if (tab) tab.pendingEdits = [...state.pendingEdits];
   updateApplySelectedState();
-  $("#commitButton").disabled = false;
 }
 
 function dataRowKey(row, rowIndex, result = state.currentTable) {
   if (row?.__rowKey) return row.__rowKey;
-  const primaryKey = result?.primaryKey || [];
-  if (primaryKey.length > 0) {
-    const pkValues = {};
-    for (const pk of primaryKey) pkValues[pk] = row?.[pk];
-    return JSON.stringify(pkValues);
-  }
-  row.__rowKey = `row-${rowIndex}-${uid()}`;
-  return row.__rowKey;
+  rememberOriginalRow(row);
+  if (!rowKeys.has(row)) rowKeys.set(row, uid());
+  return rowKeys.get(row);
 }
 
 function restoreDataSelectionFromSelectedIndex(result = state.currentTable) {
@@ -1855,9 +1845,8 @@ function restoreDataSelectionFromSelectedIndex(result = state.currentTable) {
 }
 
 function rowPkValues(row, result = state.currentTable) {
-  const pkValues = {};
-  for (const pk of result?.primaryKey || []) pkValues[pk] = row?.[pk];
-  return pkValues;
+  const original = originalRows.get(row) || row;
+  return Object.fromEntries((result?.primaryKey || []).map((pk) => [pk, original?.[pk]]));
 }
 
 function foreignKeyForColumn(columnName) {
@@ -1923,47 +1912,48 @@ function openEnumCellEditor(cell, field, row, rowIndex, rowKey, pkValues) {
 }
 
 function openTextCellInputEditor(cell, field, row, rowIndex, rowKey, pkValues) {
-  if (cell.querySelector("input")) return;
+  if (state.mutationBusy || cell.querySelector("textarea, select")) return;
   clearPendingRowInspector();
-  const beforeValue = editValue(row[field.name]);
-  const input = document.createElement("input");
+  const original = row[field.name];
+  const input = document.createElement("textarea");
   input.className = "cell-text-editor";
-  input.value = beforeValue === "NULL" ? "" : beforeValue;
+  input.setAttribute("aria-label", `Edit ${field.name}`);
+  input.value = original == null ? "" : fullValue(original);
+  input.rows = Math.min(8, Math.max(2, input.value.split("\n").length));
   cell.replaceChildren(input);
   input.focus();
   input.select();
-
+  let finished = false;
   const finish = (commit = true) => {
-    if (!cell.contains(input)) return;
-    const nextValue = input.value;
-    cell.replaceChildren();
-    if (commit && nextValue !== beforeValue) {
-      cell.classList.add("changed");
-      recordCellEdit({
-        row,
-        rowIndex,
-        rowKey,
-        pkValues,
-        column: field.name,
-        value: nextValue
-      });
-      renderCellValue(cell, field, row, cellValue(nextValue));
-    } else {
-      renderCellValue(cell, field, row, cellValue(row[field.name]));
+    if (finished) return true;
+    if (commit) {
+      try {
+        const type = state.currentTableInfo?.columns?.find((column) => column.name === field.name)?.type || "";
+        const value = parseCellInput(input.value, original, type);
+        if (!sameValue(value, original)) recordCellEdit({ row, rowIndex, rowKey, pkValues, column: field.name, value });
+      } catch (error) {
+        input.setAttribute("aria-invalid", "true");
+        showToast(error.message, "error");
+        if (document.hasFocus()) requestAnimationFrame(() => input.focus());
+        return false;
+      }
     }
-    showRowInspector(row, rowIndex, cell);
+    finished = true;
+    renderCellValue(cell, field, row, cellValue(row[field.name]));
+    cell.classList.toggle("changed", state.pendingEdits.some((change) => change.rowKey === rowKey && change.column === field.name));
+    cell.focus({ preventScroll: true });
+    updateExpandedRow(cell.closest("tr"), row, state.currentTable.fields, "data");
+    return true;
   };
-
   input.addEventListener("mousedown", (event) => event.stopPropagation());
   input.addEventListener("click", (event) => event.stopPropagation());
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") {
+    event.stopPropagation();
+    if (event.key === "Escape") { event.preventDefault(); finish(false); }
+    if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); finish(true); }
+    if (event.key === "Tab") {
       event.preventDefault();
-      finish(true);
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      finish(false);
+      if (finish(true)) focusAdjacentCell(cell, event.shiftKey ? -1 : 1, 0);
     }
   });
   input.addEventListener("blur", () => finish(true));
@@ -2040,11 +2030,11 @@ function filtersAppliedForTab(tab = activeTableTab()) {
 }
 
 function activeQueryFiltersForTab(tab = activeTableTab()) {
-  return filtersAppliedForTab(tab) ? cloneFilters(tab?.filters || []) : [];
+  return cloneFilters(tab?.appliedFilters || (filtersAppliedForTab(tab) ? tab?.filters || [] : []));
 }
 
 function activeQueryFilterJoinForTab(tab = activeTableTab()) {
-  return filtersAppliedForTab(tab) ? normalizedFilterJoin(tab?.filterJoin || state.filterJoin) : "and";
+  return normalizedFilterJoin(tab?.appliedFilterJoin || (filtersAppliedForTab(tab) ? tab?.filterJoin || state.filterJoin : "and"));
 }
 
 function activeTableTab() {
@@ -2085,7 +2075,6 @@ function saveActiveTabState() {
   tab.filters = cloneFilters(state.filters);
   tab.filterJoin = normalizedFilterJoin(state.filterJoin);
   tab.filterBarOpen = !$("#filterBar")?.hidden && state.filters.length > 0;
-  tab.sort = state.currentTable?.sort || tab.sort || null;
   tab.gridSearch = $("#gridSearch")?.value || "";
   tab.selectedRowIndex = state.selectedRowIndex;
   tab.pendingEdits = [...state.pendingEdits];
@@ -2224,6 +2213,7 @@ function showRowInspector(row, rowIndex, anchorCell = null, options = {}) {
 }
 
 function closeRowInspector() {
+  state.inspectorOpen = false;
   clearPendingRowInspector();
   state.selectedRowIndex = null;
   state.selectedRows = new Set();
@@ -2257,7 +2247,7 @@ function setGridLoading(schema, table) {
 
 function updateDataRefreshButton() {
   $$(".refresh-data-action").forEach((refreshButton) => {
-    const active = Boolean(state.dataRefreshLoading);
+    const active = Boolean(state.dataRefreshLoading || activeTableTab()?.loading || state.mutationBusy);
     refreshButton.disabled = !state.currentTable || active;
     refreshButton.classList.toggle("loading", active);
   });
@@ -2287,6 +2277,9 @@ function renderDataTabs() {
     title.textContent = tab.title;
     const close = document.createElement("span");
     close.className = "data-tab-close";
+    close.setAttribute("role", "button"); close.tabIndex = 0;
+    close.setAttribute("aria-label", `Close ${tab.title || "tab"}`);
+    close.addEventListener("keydown", (event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); event.stopPropagation(); close.click(); } });
     close.textContent = "x";
     close.title = "Close tab";
     close.addEventListener("click", (event) => {
@@ -2300,6 +2293,10 @@ function renderDataTabs() {
 }
 
 function closeTableTab(id) {
+  saveActiveTabState();
+  const closing = state.tableTabs.find((tab) => tab.id === id);
+  if (!canLeaveStructure() || closing?.pendingEdits?.length) { showToast("Save or discard edits before closing this table.", "error"); return; }
+  if (closing) closing.loadToken = null;
   const index = state.tableTabs.findIndex((tab) => tab.id === id);
   if (index < 0) return;
   state.tableTabs.splice(index, 1);
@@ -2334,8 +2331,11 @@ function closeTableTab(id) {
 }
 
 function activateTableTab(id) {
+  if (!canLeaveStructure()) return;
+  saveActiveTabState();
   const tab = state.tableTabs.find((item) => item.id === id);
   if (!tab) return;
+  state.dataRefreshLoading = null;
   state.activeTableTabId = id;
   state.selectedSchema = tab.schema;
   state.selectedTableKey = id;
@@ -2604,7 +2604,7 @@ function reorderConnection(sourceId, targetId) {
   if (from < 0 || to < 0) return;
   const [moved] = state.connections.splice(from, 1);
   state.connections.splice(to, 0, moved);
-  save(storageKeys.connections, state.connections);
+  saveConnections();
   state.draggedConnectionId = null;
   renderConnections();
 }
@@ -2867,7 +2867,7 @@ function renderHistory() {
     if (isDirectSql) {
       const favoriteButton = document.createElement("button");
       favoriteButton.type = "button";
-      favoriteButton.className = `icon-button mini-icon ${favoriteForSql(item.sql || "", item.connectionId || null) ? "active" : ""}`;
+      favoriteButton.className = `icon-button mini-icon ${favoriteForSql(item.sql || "", item.connectionId || null, item.database || "") ? "active" : ""}`;
       favoriteButton.title = "Toggle favorite";
       favoriteButton.innerHTML = '<span data-icon="star"></span>';
       favoriteButton.addEventListener("click", (event) => {
@@ -2885,11 +2885,13 @@ function renderHistory() {
       });
       actions.append(favoriteButton);
     }
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
     row.addEventListener("click", () => {
-      if (isDirectSql) createSqlTab(item.sql);
-      setView("connections");
-      showSqlMode();
+      if (item.sql) void openFavoriteSql(item);
+      else showToast(item.label || "This history entry has no SQL.");
     });
+    row.addEventListener("keydown", (event) => { if (event.target === row && event.key === "Enter") row.click(); });
     list.append(row);
   }
   installIcons();
@@ -2915,7 +2917,7 @@ function renderFavorites() {
     return `${item.title || ""} ${item.sql || ""} ${item.connectionName || ""} ${item.database || ""}`.toLowerCase().includes(search);
   });
   if (items.length === 0) {
-    list.innerHTML = '<div class="empty-state">No favorite queries yet.</div>';
+    list.innerHTML = `<div class="empty-state">${search ? 'No favorites match this search.' : 'Save a query with Cmd/Ctrl+S to find it here.'}</div>`;
     return;
   }
   list.innerHTML = "";
@@ -3045,12 +3047,16 @@ function renderFavoriteItem(parent, item) {
 async function openFavoriteSql(item) {
   if (item.connectionId && state.activeConnectionId !== item.connectionId) {
     const connection = state.connections.find((candidate) => candidate.id === item.connectionId);
-    if (connection) await connect(connection.id);
-    else showToast("Favorite connection is missing. Opening SQL without switching.", "error");
+    if (!connection) { showToast("This query's connection is missing. Restore the connection or copy the SQL from the menu.", "error"); return; }
+    await connect(connection.id);
+    if (state.activeConnectionId !== item.connectionId) return;
+  }
+  if (item.database && activeConnection()?.database !== item.database) {
+    await switchDatabase(item.database);
+    if (activeConnection()?.database !== item.database) return;
   }
   createSqlTab(item.sql, item.title || null);
-  setView("connections");
-  showSqlMode();
+  setView("connections"); showSqlMode();
 }
 
 function openFavoriteMenu(id, anchor) {
@@ -3249,7 +3255,6 @@ function openConnectionDialog(connection = null) {
 }
 
 function readConnectionForm() {
-  const rememberSecrets = $("#rememberSecrets").checked;
   return {
     id: $("#connectionForm").dataset.id || uid(),
     name: $("#connName").value.trim(),
@@ -3260,22 +3265,39 @@ function readConnectionForm() {
     port: Number($("#connPort").value || 5432),
     database: $("#connDatabase").value.trim(),
     user: $("#connUser").value.trim(),
-    password: rememberSecrets ? $("#connPassword").value : "",
+    password: $("#connPassword").value,
     ssl: $("#connSsl").checked,
     ssh: {
       enabled: $("#sshEnabled").checked,
       host: $("#sshHost").value.trim(),
       port: Number($("#sshPort").value || 22),
       username: $("#sshUser").value.trim(),
-      password: rememberSecrets ? $("#sshPassword").value : "",
+      password: $("#sshPassword").value,
       privateKeyPath: $("#sshPrivateKeyPath").value.trim(),
-      privateKey: rememberSecrets ? $("#sshPrivateKey").value : "",
-      passphrase: rememberSecrets ? $("#sshPassphrase").value : ""
+      privateKey: $("#sshPrivateKey").value,
+      passphrase: $("#sshPassphrase").value
     }
   };
 }
 
+function saveConnections() {
+  const connections = state.settings.rememberSecrets === false ? state.connections.map((connection) => ({
+    ...connection, password: "", ssh: { ...connection.ssh, password: "", privateKey: "", passphrase: "" }
+  })) : state.connections;
+  return save(storageKeys.connections, connections);
+}
+
+function canUpdateConnection(connection) {
+  const existing = state.connections.find((item) => item.id === connection.id);
+  const open = state.connectionTabs.some((tab) => tab.connectionId === connection.id);
+  if (existing && open && JSON.stringify(connectionConfig(existing)) !== JSON.stringify(connectionConfig(connection))) {
+    showToast("Close this connection's workspace before changing its connection details.", "error"); return false;
+  }
+  return true;
+}
+
 function upsertConnection(connection) {
+  if (!canUpdateConnection(connection)) return false;
   applySharedTagColor(connection);
   const index = state.connections.findIndex((item) => item.id === connection.id);
   if (index >= 0) state.connections.splice(index, 1, connection);
@@ -3284,10 +3306,11 @@ function upsertConnection(connection) {
   if (openTab) {
     openTab.title = connection.name;
   }
-  save(storageKeys.connections, state.connections);
+  saveConnections();
   renderTagDatalist();
   renderConnections();
   renderConnectionTabs();
+  return true;
 }
 
 function duplicateConnection(connection) {
@@ -3298,7 +3321,7 @@ function duplicateConnection(connection) {
   copy.name = `${connection.name} Copied`;
   applySharedTagColor(copy);
   state.connections.unshift(copy);
-  save(storageKeys.connections, state.connections);
+  saveConnections();
   renderTagDatalist();
   renderConnections();
   showToast(`Duplicated ${connection.name}.`);
@@ -3455,6 +3478,7 @@ async function importConnectionsFile(event) {
 
     const imported = rawConnections.map(importedConnectionFromRaw).filter(Boolean);
     if (imported.length === 0) throw new Error("No connections found in this file.");
+    if (imported.some((connection) => !canUpdateConnection(connection))) return;
 
     let added = 0;
     let updated = 0;
@@ -3471,7 +3495,7 @@ async function importConnectionsFile(event) {
       const tab = state.connectionTabs.find((item) => item.connectionId === connection.id);
       if (tab) tab.title = connection.name;
     }
-    save(storageKeys.connections, state.connections);
+    saveConnections();
     renderTagDatalist();
     renderConnections();
     renderConnectionTabs();
@@ -3482,6 +3506,9 @@ async function importConnectionsFile(event) {
 }
 
 function deleteConnection(connection) {
+  saveActiveConnectionTabState();
+  const owner = state.connectionTabs.find((tab) => tab.connectionId === connection.id);
+  if (state.mutationBusy || owner?.tableTabs?.some((tab) => tab.pendingEdits?.length) || owner?.pendingObjectDeletes?.length || owner?.sqlTabs?.some((tab) => tab.running || tab.generating) || (state.activeConnectionId === connection.id && !canLeaveStructure())) { showToast("Finish or discard this connection's pending work before deleting it.", "error"); return; }
   if (!confirm(`Delete connection "${connection.name}"?`)) return;
   const wasActive = state.activeConnectionId === connection.id;
   state.selectedConnectionIds.delete(connection.id);
@@ -3501,7 +3528,7 @@ function deleteConnection(connection) {
     renderDataTabs();
   }
   localStorage.removeItem(catalogKey(connection));
-  save(storageKeys.connections, state.connections);
+  saveConnections();
   renderConnections();
   renderConnectionTabs();
   showToast(`Deleted ${connection.name}.`);
@@ -3528,6 +3555,7 @@ function importConnectionUrl() {
 }
 
 async function connect(id) {
+  if (state.mutationBusy || !canLeaveStructure()) return;
   saveActiveConnectionTabState();
   const tab = getOrCreateConnectionTab(id);
   restoreConnectionTab(tab);
@@ -3568,7 +3596,7 @@ async function connect(id) {
     showToast(`Connected to ${connection.name}.`);
   } catch (error) {
     if (state.connectionLoadToken !== token || state.activeConnectionId !== id) return;
-    const timedOut = /timed out|timeout/i.test(error.message || "");
+    const timedOut = /\b(?:timed[ -]out|timeout)\b/i.test(error.message || "");
     tab.status = timedOut ? "Connection timed out" : "Connection failed";
     $("#connectionState").textContent = tab.status;
     setReady(tab.status);
@@ -3644,51 +3672,34 @@ function renderDatabaseList() {
 
 async function switchDatabase(databaseName) {
   const connection = activeConnection();
-  if (!connection || !databaseName) return;
-  if (connection.database === databaseName) {
-    $("#databaseDialog").close();
-    return;
-  }
+  if (!connection || !databaseName || state.mutationBusy) return;
+  if (connection.database === databaseName) { $("#databaseDialog").close(); return; }
   saveActiveConnectionTabState();
-  connection.database = databaseName;
-  save(storageKeys.connections, state.connections);
-  $("#databaseDialog").close();
-  $("#connectionState").textContent = `Switching to ${databaseName}...`;
-  resetActiveDatabaseWorkspace();
-  renderConnections();
-  renderConnectionTabs();
-  const token = uid();
-  const deadline = Date.now() + connectionTimeoutMs;
-  const timeoutMessage = connectionTimeoutMessage(connection);
-  state.connectionLoadToken = token;
-  try {
-    const test = await api(
-      "/api/test-connection",
-      { config: connectionConfig(connection) },
-      { timeoutMs: remainingDeadlineMs(deadline), timeoutMessage }
-    );
-    if (state.connectionLoadToken !== token) return;
-    const tab = activeConnectionTab();
-    if (tab) tab.status = `${test.data.user}@${test.data.database}`;
-    $("#connectionState").textContent = `${test.data.user}@${test.data.database}`;
-    await refreshSchema({
-      timeoutMs: remainingDeadlineMs(deadline),
-      timeoutMessage,
-      rethrow: true,
-      connectionToken: token
-    });
-    if (state.connectionLoadToken !== token) return;
-    saveActiveConnectionTabState();
-    showToast(`Opened database ${databaseName}.`);
-  } catch (error) {
-    if (state.connectionLoadToken !== token) return;
-    const timedOut = /timed out|timeout/i.test(error.message || "");
-    $("#connectionState").textContent = timedOut ? "Connection timed out" : "Connection failed";
-    setSchemaError(error.message);
-    showToast(error.message, "error");
-  } finally {
-    if (state.connectionLoadToken === token) state.connectionLoadToken = null;
+  if (state.tableTabs.some((tab) => tab.pendingEdits?.length) || state.pendingObjectDeletes.length || hasStructureChanges() || state.sqlTabs.some((tab) => tab.running || tab.generating)) {
+    showToast("Save or discard pending changes and wait for queries before switching databases.", "error"); return;
   }
+  const owner = activeConnectionTab();
+  state.mutationBusy = true;
+  updateQueryControls();
+  $("#openSelectedDatabaseButton").disabled = true;
+  setBusy(`Opening ${databaseName}…`);
+  try {
+    const response = await api("/api/test-connection", { config: connectionConfig({ ...connection, database: databaseName }) }, { timeoutMs: connectionTimeoutMs });
+    if (activeConnectionTab() !== owner) return;
+    persistSqlDrafts();
+    connection.database = databaseName;
+    saveConnections();
+    resetActiveDatabaseWorkspace();
+    restoreSqlDrafts();
+    owner.status = `${response.data.user}@${databaseName}`;
+    $("#connectionState").textContent = owner.status;
+    $("#databaseDialog").close();
+    await refreshSchema({ rethrow: true });
+    saveActiveConnectionTabState();
+    renderConnections(); renderConnectionTabs();
+    showToast(`Opened database ${databaseName}.`);
+  } catch (error) { setReady("Database switch failed"); showToast(error.message, "error"); }
+  finally { state.mutationBusy = false; updateQueryControls(); renderDatabaseList(); }
 }
 
 async function createDatabaseFromDialog() {
@@ -3748,6 +3759,11 @@ async function refreshSchema(options = {}) {
     renderSchema();
     return;
   }
+  const owner = activeConnectionTab();
+  const database = connection.database;
+  const schemaToken = uid();
+  if (owner) owner.schemaToken = schemaToken;
+  const isCurrent = () => activeConnectionTab() === owner && connection.database === database && owner?.schemaToken === schemaToken;
   setBusy("Loading schema");
   setSchemaLoading("Loading tables...");
   try {
@@ -3759,7 +3775,7 @@ async function refreshSchema(options = {}) {
         timeoutMessage: options.timeoutMessage
       }
     );
-    if (options.connectionToken && state.connectionLoadToken !== options.connectionToken) return;
+    if (!isCurrent() || (options.connectionToken && state.connectionLoadToken !== options.connectionToken)) return;
     state.schemas = data.schemas || [];
     state.catalog = data.catalog || { hash: "", tables: {}, customTypes: [] };
     saveCatalog(connection);
@@ -3776,7 +3792,7 @@ async function refreshSchema(options = {}) {
     renderConnectionTabs();
     setReady(`Loaded ${state.schemas.reduce((sum, schema) => sum + schema.tables.length, 0)} objects`);
   } catch (error) {
-    if (options.connectionToken && state.connectionLoadToken !== options.connectionToken) return;
+    if (!isCurrent() || (options.connectionToken && state.connectionLoadToken !== options.connectionToken)) return;
     setReady("Schema failed");
     setSchemaError(error.message);
     showToast(error.message, "error");
@@ -3786,139 +3802,108 @@ async function refreshSchema(options = {}) {
 
 async function openTable(schema, table, offset = 0, options = {}) {
   const connection = activeConnection();
-  if (!connection) {
-    showToast("Connect first.", "error");
-    return;
-  }
+  if (!connection) { showToast("Connect first.", "error"); return; }
+  if (!canLeaveStructure()) return;
   saveActiveTabState();
   const tab = getOrCreateTableTab(schema, table);
-  if (!options.force && tab.result) {
-    activateTableTab(tab.id);
-    return;
-  }
-  const preserveRows = Boolean(options.preserveRows && tab.result);
-  const loadingAction = options.loadingAction || (preserveRows ? "refresh" : "open");
+  if (!options.force && tab.result?.fields?.length) { activateTableTab(tab.id); return; }
+  if (!canReplaceTableRows(tab)) return;
+  const owner = activeConnectionTab();
+  const database = connection.database;
+  const token = uid();
+  const previousResult = tab.result;
+  const requestedSort = options.sort ?? tab.sort;
+  const filters = cloneFilters(activeQueryFiltersForTab(tab));
+  const filterJoin = activeQueryFilterJoinForTab(tab);
+  tab.loadToken = token;
+  tab.sort = requestedSort;
+  tab.loading = true;
+  tab.loadingAction = options.loadingAction;
+  tab.error = null;
   state.activeTableTabId = tab.id;
   state.selectedSchema = schema;
   state.selectedTableKey = tableKey(schema, table);
   state.selectedObjectKeys = new Set([state.selectedTableKey]);
   state.selectedTypeKeys = new Set();
-  state.schemaSelectionKind = "table";
-  state.schemaObjectSelectionAnchorKey = state.selectedTableKey;
-  state.schemaTypeSelectionAnchorKey = null;
-  state.currentOffset = offset;
-  if (!preserveRows) state.selectedRowIndex = null;
+  state.currentOffset = previousResult?.offset || 0;
+  state.selectedRowIndex = null;
   state.selectedRows = new Set();
-  state.dataSelectionAnchorKey = null;
   state.filters = cloneFilters(tab.filters);
   state.filterJoin = normalizedFilterJoin(tab.filterJoin);
-  if (!preserveRows) state.pendingEdits = [];
+  state.pendingEdits = [];
+  state.currentTable = previousResult || { schema, table, fields: [], rows: [], primaryKey: [], limit: pageSize, offset: 0 };
+  state.currentTableInfo = tab.tableInfo || null;
   $("#gridSearch").value = tab.gridSearch || "";
-  if (!preserveRows) {
-    state.currentTable = {
-      schema,
-      table,
-      fields: [],
-      rows: [],
-      primaryKey: [],
-      limit: pageSize,
-      offset,
-      hasMore: false,
-      sort: tab.sort || null
-    };
-    tab.result = state.currentTable;
-  } else {
-    state.currentTable = tab.result;
-    state.currentTable.sort = tab.sort || null;
-  }
-  tab.tableInfo = state.catalog?.tables?.[tableKey(schema, table)] || null;
-  if (!preserveRows) tab.pendingEdits = [];
   renderDataTabs();
   renderSchema();
-  if (preserveRows) {
-    $("#tableSubtitle").textContent = loadingAction === "sort"
-      ? `Sorting by ${tab.sort?.column || "column"}...`
-      : "Refreshing rows...";
-    $("#prevPageButton").disabled = true;
-    $("#nextPageButton").disabled = true;
-    renderDataGrid(state.currentTable, true);
-  } else {
-    setGridLoading(schema, table);
-  }
   showDataMode();
-  setBusy(loadingAction === "sort"
-    ? `Sorting ${schema}.${table}`
-    : loadingAction === "refresh"
-      ? `Refreshing ${schema}.${table}`
-      : `Opening ${schema}.${table}`);
-  if (loadingAction === "refresh") setDataRefreshLoading(true);
-  try {
-    const config = connectionConfig(connection);
-    const tableResponse = await api("/api/table-data", {
-      config,
-      schema,
-      table,
-      limit: pageSize,
-      offset,
-      filters: activeQueryFiltersForTab(tab),
-      filterJoin: activeQueryFilterJoinForTab(tab),
-      sort: tab.sort,
-      primaryKey: tab.tableInfo?.primaryKey || state.currentTableInfo?.primaryKey || []
+  if (previousResult?.fields?.length) renderDataGrid(previousResult, true);
+  else setGridLoading(schema, table);
+  if (options.loadingAction === "sort") {
+    addHistoryEntry("sort", `${schema}.${table} order by ${requestedSort.column} ${requestedSort.direction}`, {
+      sql: tableQueryPreview(schema, table, offset, tab)
     });
-    state.currentTable = tableResponse.data;
-    state.currentTable.sort = tab.sort || null;
-    state.currentTableInfo = state.catalog?.tables?.[tableKey(schema, table)] || null;
-    state.sortLoading = null;
-    if (loadingAction === "refresh") setDataRefreshLoading(false);
-    state.pendingEdits = [];
-    tab.result = state.currentTable;
-    tab.tableInfo = state.currentTableInfo;
-    tab.filters = cloneFilters(state.filters);
-    tab.filterJoin = normalizedFilterJoin(state.filterJoin);
-    tab.gridSearch = $("#gridSearch").value || "";
-    tab.selectedRowIndex = null;
+  } else {
+    $("#tableSubtitle").textContent = "Loading rows…";
+  }
+  $("#dataGrid").setAttribute("aria-busy", "true");
+  updateDataRefreshButton();
+  const stillValid = () => tab.loadToken === token && state.connectionTabs.includes(owner) && owner.tableTabs.includes(tab) && connection.database === database;
+  const visible = () => stillValid() && activeConnectionTab() === owner && activeTableTab() === tab;
+  try {
+    const response = await api("/api/table-data", {
+      config: connectionConfig(connection), schema, table, limit: pageSize, offset,
+      filters, filterJoin, sort: requestedSort, primaryKey: tab.tableInfo?.primaryKey || []
+    });
+    if (!stillValid()) return;
+    tab.result = { ...response.data, sort: requestedSort, appliedFilters: filters, appliedFilterJoin: filterJoin };
+    tab.tableInfo = owner.catalog?.tables?.[tableKey(schema, table)] || tab.tableInfo;
     tab.pendingEdits = [];
-    $("#commitButton").disabled = true;
-    $("#tableInfoButton").disabled = !state.currentTableInfo;
-    $("#structureInfoButton").disabled = !state.currentTableInfo;
-    updateDataRefreshButton();
-    renderDataTabs();
-    renderDataGrid(tableResponse.data, true);
-    renderStructure(state.currentTableInfo);
+    tab.selectedRowIndex = null;
+    tab.loading = false;
+    if (!visible()) return;
+    state.currentTable = tab.result;
+    state.currentTableInfo = tab.tableInfo;
+    state.currentOffset = response.data.offset;
+    state.pendingEdits = [];
+    renderDataGrid(tab.result, true);
+    renderStructure(tab.tableInfo);
     syncFilterBarVisibility();
-    const querySql = tableQueryPreview(schema, table, offset, tab);
-    $("#dataElapsed").textContent = formatDuration(tableResponse.data.elapsedMs);
-    appendQueryMessage({
-      status: "ok",
-      source: loadingAction === "refresh" ? "Refresh" : loadingAction === "sort" ? "Sort" : "Data",
-      sql: querySql,
-      elapsedMs: tableResponse.data.elapsedMs,
-      rowCount: tableResponse.data.rows.length
-    }, { global: true, targetSqlTab: null });
+    appendQueryMessage({ status: "ok", source: "Data", sql: response.data.sql || tableQueryPreview(schema, table, offset, tab), elapsedMs: response.data.elapsedMs, rowCount: response.data.rows.length }, { targetSqlTab: null });
+    if (!options.skipHistory) addHistoryEntry("table", `Open ${schema}.${table}`, { schema, table, sql: response.data.sql, filters, filterJoin, sort: requestedSort });
+    setReady(`${response.data.rows.length} rows in ${formatDuration(response.data.elapsedMs)}`);
     saveActiveConnectionTabState();
-    if (!options.skipHistory) {
-      addHistoryEntry("table", `Open ${schema}.${table}`, {
-        sql: querySql,
-        schema,
-        table,
-        filters: activeQueryFiltersForTab(tab),
-        filterJoin: activeQueryFilterJoinForTab(tab),
-        sort: tab.sort || null
-      });
-    }
-    setReady(`${tableResponse.data.rows.length} rows in ${formatDuration(tableResponse.data.elapsedMs)}`);
   } catch (error) {
-    state.sortLoading = null;
-    if (loadingAction === "refresh") setDataRefreshLoading(false);
-    if (preserveRows && state.currentTable?.fields?.length) renderDataGrid(state.currentTable, true);
-    appendQueryMessage({
-      status: "error",
-      source: "Data",
-      sql: tableQueryPreview(schema, table, offset, tab),
-      error: error.message
-    }, { global: true, targetSqlTab: null });
-    setReady("Open failed");
-    showToast(error.message, "error", { log: false });
+    if (!stillValid()) return;
+    tab.loading = false;
+    tab.error = error.message;
+    tab.sort = previousResult?.sort || null;
+    tab.appliedFilters = previousResult?.appliedFilters || [];
+    tab.appliedFilterJoin = previousResult?.appliedFilterJoin || "and";
+    tab.filterDirty = true;
+    tab.result = previousResult;
+    if (!visible()) return;
+    state.currentTable = previousResult || { schema, table, fields: [], rows: [], offset: 0 };
+    state.currentOffset = previousResult?.offset || 0;
+    if (previousResult?.fields?.length) renderDataGrid(previousResult, true);
+    else {
+      const tbody = document.createElement("tbody");
+      appendGridEmpty(tbody, 1, `Could not load ${schema}.${table}: ${error.message}`);
+      const retry = menuButton("Retry", () => openTable(schema, table, offset, { force: true }));
+      retry.className = "tool-button";
+      tbody.querySelector("td").append(retry);
+      $("#dataGrid").replaceChildren(tbody);
+    }
+    setReady("Load failed · Previous data kept");
+    showToast(error.message, "error");
+  } finally {
+    if (tab.loadToken === token) tab.loading = false;
+    if (visible()) {
+      $("#dataGrid").setAttribute("aria-busy", "false");
+      setDataRefreshLoading(false);
+      renderDataTabs();
+      updateApplySelectedState();
+    }
   }
 }
 
@@ -3926,7 +3911,7 @@ async function refreshCurrentDataTable() {
   if (!$("#structurePane").hidden) return refreshCurrentStructure();
   if ($("#dataPane").hidden || !state.currentTable) return false;
   const tab = activeTableTab();
-  if (!tab || state.dataRefreshLoading) return true;
+  if (!tab || tab.loading || !canReplaceTableRows(tab)) return true;
   saveActiveTabState();
   addHistoryEntry("refresh", `Refresh ${state.currentTable.schema}.${state.currentTable.table}`, {
     sql: tableQueryPreview(state.currentTable.schema, state.currentTable.table, state.currentOffset, tab),
@@ -3947,14 +3932,18 @@ async function refreshCurrentDataTable() {
 }
 
 async function refreshCurrentStructure() {
+  if (state.mutationBusy) return true;
   if (!state.currentTable || state.dataRefreshLoading) return Boolean(state.currentTable);
   if (hasStructureChanges() && !confirm("Discard unsaved structure edits and refresh?")) return true;
+  const owner = activeConnectionTab();
+  const origin = activeTableTab();
   const { schema, table } = state.currentTable;
   addHistoryEntry("refresh", `Refresh structure ${schema}.${table}`, { schema, table });
   setDataRefreshLoading(true);
   setBusy(`Refreshing structure ${schema}.${table}`);
   try {
-    await refreshSchema();
+    await refreshSchema({ rethrow: true });
+    if (activeConnectionTab() !== owner || activeTableTab() !== origin) return true;
     state.currentTableInfo = state.catalog?.tables?.[tableKey(schema, table)] || null;
     const tab = activeTableTab();
     if (tab) tab.tableInfo = state.currentTableInfo;
@@ -3962,14 +3951,14 @@ async function refreshCurrentStructure() {
     saveActiveConnectionTabState();
     showStructureMode();
     setReady("Structure refreshed");
-  } finally {
-    setDataRefreshLoading(false);
+  } catch (error) { showToast(error.message, "error"); } finally {
+    if (activeConnectionTab() === owner && activeTableTab() === origin) setDataRefreshLoading(false);
   }
   return true;
 }
 
 async function loadTablePage(direction) {
-  if (!state.currentTable) return;
+  if (!state.currentTable || activeTableTab()?.loading || !canReplaceTableRows()) return;
   const nextOffset = Math.max(
     0,
     state.currentOffset + (direction === "next" ? pageSize : -pageSize)
@@ -3980,33 +3969,24 @@ async function loadTablePage(direction) {
 async function toggleSort(column) {
   if (!state.currentTable) return;
   const tab = activeTableTab();
-  if (!tab) return;
-  if (state.sortLoading) return;
+  if (!tab || (tab.loading && tab.loadingAction !== "sort")) return;
   const current = tab.sort;
-  tab.sort = {
+  const sort = {
     column,
     direction: current?.column === column && current.direction === "desc" ? "asc" : "desc"
   };
-  state.currentTable.sort = tab.sort;
-  state.sortLoading = { tabId: tab.id, column };
-  renderDataGrid(state.currentTable, true);
-  addHistoryEntry("sort", `${state.currentTable.schema}.${state.currentTable.table} order by ${column} ${tab.sort.direction}`, {
-    sql: tableQueryPreview(state.currentTable.schema, state.currentTable.table, 0, tab)
+  await openTable(tab.schema, tab.table, 0, {
+    force: true,
+    loadingAction: "sort",
+    sort,
+    skipHistory: true
   });
-  await openTable(state.currentTable.schema, state.currentTable.table, 0, { force: true, preserveRows: true, loadingAction: "sort", skipHistory: true });
 }
 
-function visibleDataGridItems(result, filter = $("#gridSearch").value.trim().toLowerCase()) {
+function visibleDataGridItems(result, filter = $("#gridSearch").value) {
   return (result?.rows || [])
-    .map((row, rowIndex) => ({
-      row,
-      rowIndex,
-      rowKey: dataRowKey(row, rowIndex, result)
-    }))
-    .filter(({ row }) => {
-      if (!filter) return true;
-      return Object.values(row).some((value) => String(value ?? "").toLowerCase().includes(filter));
-    });
+    .map((row, rowIndex) => ({ row, rowIndex, rowKey: dataRowKey(row, rowIndex, result) }))
+    .filter(({ row }) => rowMatches(result.fields, row, filter));
 }
 
 function syncDataRowSelectionClasses() {
@@ -4038,19 +4018,96 @@ function selectDataGridRow(row, rowIndex, rowKey, visibleItems, mode, options = 
   const tab = activeTableTab();
   if (tab) tab.selectedRowIndex = state.selectedRowIndex;
   syncDataRowSelectionClasses();
-  if (options.showInspector !== false && activeItem) {
+  if (state.inspectorOpen && options.showInspector !== false && activeItem) {
     showRowInspector(activeItem.row, activeItem.rowIndex, options.anchorCell || null, { defer: Boolean(options.deferInspector) });
   }
   updateApplySelectedState();
 }
 
+const gridColumnWidths = new WeakMap();
+const minGridColumnWidth = 64;
+
+function renderGridHeader(table, fields, scope, renderLabel) {
+  const widths = gridColumnWidths.get(scope) || new Map();
+  const colgroup = document.createElement("colgroup");
+  const columns = fields.map(() => document.createElement("col"));
+  colgroup.append(...columns);
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  thead.append(headRow);
+  let tableWidth = 0;
+
+  function setColumnWidth(index, width) {
+    const name = fields[index].name;
+    widths.set(name, width);
+    columns[index].style.width = `${width}px`;
+  }
+
+  function restoreWidths(initialWidths) {
+    initialWidths.forEach((width, index) => {
+      setColumnWidth(index, width);
+      tableWidth += width;
+    });
+    colgroup.className = "grid-column-widths";
+    table.style.setProperty("--grid-width", `${tableWidth}px`);
+    gridColumnWidths.set(scope, widths);
+  }
+
+  function resizeColumn(index, width) {
+    if (!tableWidth) {
+      restoreWidths(Array.from(headRow.cells, (th) => Math.round(th.getBoundingClientRect().width)));
+    }
+    const nextWidth = Math.max(minGridColumnWidth, Math.round(width));
+    tableWidth += nextWidth - widths.get(fields[index].name);
+    setColumnWidth(index, nextWidth);
+    table.style.setProperty("--grid-width", `${tableWidth}px`);
+  }
+
+  fields.forEach((field, index) => {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.className = "grid-column-header";
+    renderLabel(th, field);
+    const handle = document.createElement("button");
+    handle.type = "button";
+    handle.className = "column-resize-handle";
+    handle.setAttribute("aria-label", `Resize ${field.name} column`);
+    handle.setAttribute("aria-keyshortcuts", "ArrowLeft ArrowRight");
+    handle.title = "Drag to resize column";
+    let drag = null;
+    handle.addEventListener("pointerdown", (event) => {
+      if (!event.isPrimary || event.button !== 0) return;
+      event.preventDefault();
+      drag = { x: event.clientX, width: th.getBoundingClientRect().width };
+      handle.setPointerCapture(event.pointerId);
+    });
+    handle.addEventListener("pointermove", (event) => {
+      if (!drag || !handle.hasPointerCapture(event.pointerId)) return;
+      resizeColumn(index, drag.width + event.clientX - drag.x);
+    });
+    handle.addEventListener("lostpointercapture", () => { drag = null; });
+    handle.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      resizeColumn(index, th.getBoundingClientRect().width + (event.key === "ArrowRight" ? 16 : -16));
+    });
+    th.append(handle);
+    headRow.append(th);
+  });
+  if (widths.size) restoreWidths(fields.map(({ name }) => widths.get(name) ?? 140));
+  return [colgroup, thead];
+}
+
 function renderDataGrid(result, editable = false) {
   const table = $("#dataGrid");
   const filter = $("#gridSearch").value.trim().toLowerCase();
+  const tab = activeTableTab();
+  $("#tableInfoButton").disabled = !state.currentTableInfo;
+  $("#structureInfoButton").disabled = !state.currentTableInfo;
   $("#tableTitle").textContent = result?.schema ? `${result.schema}.${result.table}` : "No table selected";
   const rowStart = result?.rows?.length ? result.offset + 1 : result?.offset || 0;
   const rowEnd = result ? result.offset + (result.rows?.length || 0) : 0;
-  const loadingSort = state.sortLoading?.tabId === state.activeTableTabId ? state.sortLoading : null;
+  const loadingSort = tab?.loading && tab.loadingAction === "sort" ? tab.sort : null;
   $("#tableSubtitle").textContent = loadingSort
     ? `sorting by ${loadingSort.column}...`
     : result?.primaryKey?.length
@@ -4074,22 +4131,21 @@ function renderDataGrid(result, editable = false) {
 
   const visibleItems = visibleDataGridItems(result, filter);
 
-  const thead = document.createElement("thead");
-  const headRow = document.createElement("tr");
-  for (const field of result.fields) {
-    const th = document.createElement("th");
+  const header = renderGridHeader(table, result.fields, tab || result, (th, field) => {
     const sortButton = document.createElement("button");
     sortButton.type = "button";
     sortButton.className = "column-sort-button";
+    const sort = loadingSort || result.sort;
+    const direction = sort?.column === field.name ? sort.direction : "";
     const activeSort = result.sort?.column === field.name ? result.sort.direction : "";
-    sortButton.textContent = `${field.name}${activeSort ? ` ${activeSort === "desc" ? "↓" : "↑"}` : ""}`;
-    sortButton.disabled = Boolean(loadingSort);
+    if (activeSort) th.setAttribute("aria-sort", activeSort === "desc" ? "descending" : "ascending");
+    sortButton.textContent = `${field.name}${direction ? ` ${direction === "desc" ? "↓" : "↑"}` : ""}`;
+    sortButton.title = field.name;
+    sortButton.disabled = Boolean(tab?.loading && !loadingSort);
     sortButton.classList.toggle("sorting", loadingSort?.column === field.name);
     sortButton.addEventListener("click", () => toggleSort(field.name));
     th.append(sortButton);
-    headRow.append(th);
-  }
-  thead.append(headRow);
+  });
 
   const tbody = document.createElement("tbody");
   visibleItems.forEach(({ row, rowIndex, rowKey }) => {
@@ -4104,7 +4160,7 @@ function renderDataGrid(result, editable = false) {
     const selectRow = (mode = "single", options = {}) => selectDataGridRow(row, rowIndex, rowKey, visibleItems, mode, options);
     tr.addEventListener("mousedown", (event) => {
       if (event.button !== 0) return;
-      if (event.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
+      if (event.target?.closest?.("button, input, textarea, select, [contenteditable='true']")) return;
       event.preventDefault();
       const mode = selectionModeFromEvent(event);
       selectRow(mode, { showInspector: false });
@@ -4118,93 +4174,47 @@ function renderDataGrid(result, editable = false) {
       event.preventDefault();
       state.activeGridSource = "data";
       if (!state.selectedRows.has(rowKey)) selectRow("single", { anchorCell: event.target?.closest?.("td") || null });
-      openGridContextMenu(event, "data");
+      openGridContextMenu(event, "data", row);
     });
     tr.addEventListener("click", (event) => {
       if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-      selectRow("single", {
-        anchorCell: event.target?.closest?.("td") || null,
-        deferInspector: event.detail === 1
-      });
+      if (event.target.closest("button, textarea, select")) return;
+      selectRow("single", { showInspector: false });
+      const cell = event.target.closest("td");
+      cell?.focus({ preventScroll: true });
+      if (event.detail === 1) toggleExpandedRow(tr, row, result.fields, "data");
     });
 
-    result.fields.forEach((field) => {
+    result.fields.forEach((field, columnIndex) => {
       const td = document.createElement("td");
-      const value = row[field.name];
-      const displayValue = cellValue(value);
-      const full = fullValue(value);
-      td.title = full;
-      renderCellValue(td, field, row, displayValue);
-      const canEdit = editable && !row.__pendingDelete && (result.primaryKey?.length || row.__pendingInsert);
-      if (canEdit) {
-        const enumOptions = enumOptionsForColumn(field.name);
-        if (enumOptions.length > 0) {
-          let enumEditorTimer = null;
-          td.classList.add("editable-cell");
-          td.addEventListener("click", (event) => {
-            event.stopPropagation();
-            if (event.detail >= 3) {
-              clearTimeout(enumEditorTimer);
-              openTextCellInputEditor(td, field, row, rowIndex, rowKey, pkValues);
-              return;
-            }
-            if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-            selectRow("single", { anchorCell: td, deferInspector: event.detail === 1 });
-          });
-          td.addEventListener("dblclick", (event) => {
-            event.stopPropagation();
-            clearPendingRowInspector();
-            clearTimeout(enumEditorTimer);
-            enumEditorTimer = setTimeout(() => {
-              enumEditorTimer = null;
-              openEnumCellEditor(td, field, row, rowIndex, rowKey, pkValues);
-              showRowInspector(row, rowIndex, td);
-            }, 220);
-          });
-          tr.append(td);
-          return;
-        }
-        td.addEventListener("click", (event) => {
-          event.stopPropagation();
-          if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-          selectRow("single", { anchorCell: td, deferInspector: event.detail === 1 });
-        });
-        td.addEventListener("dblclick", (event) => {
-          event.stopPropagation();
-          clearPendingRowInspector();
-          td.contentEditable = "true";
-          td.focus();
-          showRowInspector(row, rowIndex, td);
-        });
-        td.addEventListener("focus", () => {
-          td.dataset.before = editValue(value);
-          td.textContent = editValue(value);
-          if (td.textContent === "NULL") td.textContent = "";
-        });
-        td.addEventListener("blur", () => {
-          const nextValue = td.textContent;
-          if (nextValue === td.dataset.before) {
-            td.contentEditable = "false";
-            return;
-          }
-          td.classList.add("changed");
-          recordCellEdit({
-            row,
-            rowIndex,
-            rowKey,
-            pkValues,
-            column: field.name,
-            value: nextValue
-          });
-          td.contentEditable = "false";
-        });
-      }
+      td.dataset.column = field.name;
+      td.tabIndex = columnIndex === 0 && rowIndex === visibleItems[0]?.rowIndex ? 0 : -1;
+      renderCellValue(td, field, row, cellValue(row[field.name]));
+      const canEdit = editable && !row.__pendingDelete && !state.mutationBusy && !tab?.loading && (result.primaryKey?.length || row.__pendingInsert);
+      td.classList.toggle("editable-cell", Boolean(canEdit));
+      td.classList.toggle("changed", state.pendingEdits.some((change) => change.rowKey === rowKey && change.column === field.name));
+      td.title = `${field.name} · Click to expand full row${canEdit ? " · Double-click or F2 to edit" : " · Read only"}`;
+      td.addEventListener("dblclick", (event) => {
+        if (!canEdit || event.target.closest("button, textarea, select")) return;
+        event.stopPropagation();
+        if (enumOptionsForColumn(field.name).length) openEnumCellEditor(td, field, row, rowIndex, rowKey, pkValues);
+        else openTextCellInputEditor(td, field, row, rowIndex, rowKey, pkValues);
+      });
+      td.addEventListener("keydown", (event) => handleCellNavigation(event, td, tr, row, result.fields, "data", canEdit
+        ? () => enumOptionsForColumn(field.name).length
+          ? openEnumCellEditor(td, field, row, rowIndex, rowKey, pkValues)
+          : openTextCellInputEditor(td, field, row, rowIndex, rowKey, pkValues)
+        : null));
       tr.append(td);
     });
     tbody.append(tr);
   });
 
-  table.replaceChildren(thead, tbody);
+  if (!visibleItems.length) appendGridEmpty(tbody, result.fields.length, filter ? "No rows match this page search." : "This table returned no rows.", filter ? () => { $("#gridSearch").value = ""; tab.gridSearch = ""; renderDataGrid(result, editable); } : null);
+  table.replaceChildren(...header, tbody);
+  $("#pageInfo").textContent += filter ? ` · ${visibleItems.length} matches on this page` : "";
+  $("#prevPageButton").disabled ||= Boolean(tab?.loading);
+  $("#nextPageButton").disabled ||= Boolean(tab?.loading);
   const selectedItem = visibleItems.find((item) => item.rowIndex === state.selectedRowIndex);
   if (selectedItem) {
     renderRowInspector(selectedItem.row, selectedItem.rowIndex);
@@ -4215,9 +4225,14 @@ function renderDataGrid(result, editable = false) {
 }
 
 function updateApplySelectedState() {
-  const hasPending = state.pendingEdits.length > 0 || state.pendingObjectDeletes.length > 0;
-  $("#applySelectedButton").disabled = !hasPending;
-  $("#commitButton").disabled = !hasPending;
+  const count = state.pendingEdits.length + state.pendingObjectDeletes.length;
+  $("#applySelectedButton").disabled = count === 0 || state.mutationBusy;
+  $("#commitButton").disabled = count === 0 || state.mutationBusy;
+  $("#pendingStatus").textContent = count ? `${count} pending change${count === 1 ? "" : "s"}` : "No pending changes";
+  $("#discardEditsButton").disabled = count === 0 || state.mutationBusy;
+  $("#addRowButton").disabled = !state.currentTable?.primaryKey?.length || state.mutationBusy || Boolean(activeTableTab()?.loading);
+  $("#deleteRowsButton").disabled = !state.currentTable?.primaryKey?.length || !activeDataSelection().length || state.mutationBusy;
+  $("#inspectRowButton").disabled = !activeDataSelection().length;
 }
 
 function activeDataSelection() {
@@ -4327,7 +4342,7 @@ function selectAllDataRows() {
 function selectAllResultRows() {
   const result = activeResult();
   if ($(".results-pane")?.hidden || !result?.rows?.length || activeSqlTab()?.resultView !== "data") return false;
-  state.selectedResultRows = new Set(result.rows.map((_, rowIndex) => rowIndex));
+  state.selectedResultRows = new Set(result.rows.map((row, rowIndex) => ({ row, rowIndex })).filter(({ row }) => rowMatches(result.fields, row, activeSqlTab()?.resultSearch || "")).map(({ rowIndex }) => rowIndex));
   state.resultSelectionAnchorIndex = result.rows.length ? 0 : null;
   state.activeGridSource = "result";
   renderResults();
@@ -4372,15 +4387,17 @@ function selectedRowsToInsertStatements(fields, rows, source) {
   }).join("\n");
 }
 
-async function copySelectedRows(format, source) {
-  const { fields, rows } = selectionForSource(source);
+async function copySelectedRows(format, source, column) {
+  const selection = selectionForSource(source);
+  const { rows } = selection;
+  const fields = column === undefined ? selection.fields : selection.fields.filter((field) => field.name === column);
   if (!fields.length || !rows.length) {
     showToast("Select rows first.", "error");
     return;
   }
   const textValue = {
     plain: selectedRowsToPlainText(fields, rows),
-    json: JSON.stringify(rows, null, 2),
+    json: JSON.stringify(rowsForExport(fields, rows), null, 2),
     html: selectedRowsToHtml(fields, rows),
     markdown: selectedRowsToMarkdown(fields, rows),
     csv: selectedRowsToCsv(fields, rows, false),
@@ -4388,7 +4405,7 @@ async function copySelectedRows(format, source) {
     insert: selectedRowsToInsertStatements(fields, rows, source)
   }[format] || "";
   await writeClipboard(textValue);
-  showToast("Copied selected rows.");
+  showToast(column === undefined ? "Copied selected rows." : "Copied selected column values.");
   closeGridContextMenu();
 }
 
@@ -4421,7 +4438,7 @@ function handleGridKeyboardShortcut(event) {
 }
 
 function addPendingInsert(row) {
-  if (!state.currentTable) return;
+  if (!state.currentTable || state.mutationBusy || activeTableTab()?.loading) return;
   row.__pendingInsert = true;
   row.__rowKey = `insert-${uid()}`;
   state.currentTable.rows.unshift(row);
@@ -4442,19 +4459,19 @@ function addPendingInsert(row) {
 function addEmptyRow() {
   if (!state.currentTable) return;
   const row = {};
-  for (const field of state.currentTable.fields || []) row[field.name] = "";
+  // Omitted values use database defaults. NULL is an explicit editor action.
   addPendingInsert(row);
   closeGridContextMenu();
 }
 
 function duplicateSelectedRows() {
   const selected = activeDataSelection();
-  if (!state.currentTable || selected.length === 0) return;
+  if (state.mutationBusy || !state.currentTable || selected.length === 0) return;
   for (const { row } of selected.reverse()) {
     const next = {};
     for (const field of state.currentTable.fields || []) {
       next[field.name] = row[field.name];
-      if (state.currentTable.primaryKey?.includes(field.name)) next[field.name] = "";
+      if (state.currentTableInfo?.columns?.some((column) => column.name === field.name && (column.default_value || column.is_identity))) delete next[field.name];
     }
     addPendingInsert(next);
   }
@@ -4466,7 +4483,13 @@ function markSelectedRowsForDelete(options = {}) {
   const ignoreFk = typeof options === "object" && Boolean(options.ignoreFk);
   const selected = activeDataSelection();
   if (!state.currentTable?.primaryKey?.length || selected.length === 0) return;
+  if (state.mutationBusy) return;
   for (const { row, rowIndex, rowKey } of selected) {
+    if (row.__pendingInsert) {
+      state.currentTable.rows = state.currentTable.rows.filter((item) => item !== row);
+      state.pendingEdits = state.pendingEdits.filter((change) => change.rowKey !== rowKey);
+      continue;
+    }
     row.__pendingDelete = ignoreFk ? "ignore-fk" : cascade ? "cascade" : "delete";
     if (!state.pendingEdits.some((change) => change.rowKey === rowKey && ["delete", "deleteCascade", "deleteIgnoreFk"].includes(change.action))) {
       state.pendingEdits.push({
@@ -4642,12 +4665,22 @@ function placeFixedMenu(menu, clientX, clientY, options = {}) {
   return { left, top, width: rect.width, height: rect.height };
 }
 
-function openGridContextMenu(event, source) {
+function openGridContextMenu(event, source, row) {
   const menu = $("#gridContextMenu");
   const isData = source === "data";
   const { rows } = selectionForSource(source);
+  const column = event.target.closest("td[data-column]")?.dataset.column;
   const canMutate = isData && state.currentTable?.primaryKey?.length;
   menu.innerHTML = "";
+  if (column !== undefined) {
+    menu.append(menuButton("Copy value", () => {
+      closeGridContextMenu();
+      void copyValue(row[column]);
+    }));
+    if (rows.length > 1) {
+      menu.append(menuButton("Copy column values", () => copySelectedRows("plain", source, column)));
+    }
+  }
   menu.append(
     menuButton("Paste", () => pasteRowsFromClipboard(), !isData),
     menuButton("Duplicate", () => duplicateSelectedRows(), !isData || rows.length === 0),
@@ -4656,7 +4689,7 @@ function openGridContextMenu(event, source) {
   );
   const copyGroup = document.createElement("div");
   copyGroup.className = "context-submenu";
-  const copyButton = menuButton("Copy >", null, rows.length === 0);
+  const copyButton = menuButton("Copy rows >", null, rows.length === 0);
   const submenu = document.createElement("div");
   submenu.className = "context-submenu-panel";
   [
@@ -4723,6 +4756,7 @@ function renderRowInspector(row, rowIndex = null) {
     return;
   }
 
+  if (!state.inspectorOpen) { setRowInspectorVisible(false); return; }
   setRowInspectorVisible(true);
   meta.textContent = `Row ${(state.currentTable.offset || 0) + rowIndex + 1}`;
   body.innerHTML = "";
@@ -4732,70 +4766,12 @@ function renderRowInspector(row, rowIndex = null) {
     const label = document.createElement("div");
     label.className = "inspector-label";
     label.textContent = field.name;
-    const enumOptions = enumOptionsForColumn(field.name);
-    let value;
-    if (enumOptions.length > 0 && state.currentTable.primaryKey?.length) {
-      value = document.createElement("select");
-      value.className = "inspector-value inspector-select-editor";
-      const current = row[field.name] ?? "";
-      const options = enumOptions.includes(current) || current === "" ? enumOptions : [current, ...enumOptions];
-      value.innerHTML = [
-        current === "" ? '<option value=""></option>' : "",
-        ...options.map((option) => `<option value="${escapeHtml(option)}">${escapeHtml(option)}</option>`)
-      ].join("");
-      value.value = current;
-      value.addEventListener("change", () => {
-        value.classList.add("changed");
-        const pkValues = {};
-        for (const pk of state.currentTable.primaryKey) pkValues[pk] = row[pk];
-        recordCellEdit({
-          row,
-          rowIndex,
-          rowKey: JSON.stringify(pkValues),
-          pkValues,
-          column: field.name,
-          value: value.value
-        });
-      });
-    } else {
-      value = document.createElement("pre");
-      value.className = "inspector-value";
-      value.textContent = fullValue(row[field.name]);
-    }
-    if (state.currentTable.primaryKey?.length) {
-      if (enumOptions.length > 0) {
-        item.append(label, value);
-        body.append(item);
-        continue;
-      }
-      const pkValues = {};
-      for (const pk of state.currentTable.primaryKey) pkValues[pk] = row[pk];
-      const rowKey = JSON.stringify(pkValues);
-      value.contentEditable = "true";
-      value.addEventListener("focus", () => {
-        value.dataset.before = editValue(row[field.name]);
-        value.textContent = editValue(row[field.name]);
-      });
-      value.addEventListener("blur", () => {
-        const nextValue = value.textContent;
-        if (nextValue === value.dataset.before) {
-          value.textContent = fullValue(row[field.name]);
-          return;
-        }
-        value.classList.add("changed");
-        row[field.name] = nextValue;
-        state.pendingEdits.push({
-          rowIndex,
-          rowKey,
-          pkValues,
-          column: field.name,
-          value: nextValue
-        });
-        const tab = activeTableTab();
-        if (tab) tab.pendingEdits = [...state.pendingEdits];
-        updateApplySelectedState();
-      });
-    }
+    const value = document.createElement("pre");
+    value.className = "inspector-value";
+    value.textContent = fullValue(row[field.name]);
+    const copy = menuButton("Copy", () => void copyValue(row[field.name]));
+    copy.className = "tool-button";
+    label.append(copy);
     item.append(label, value);
     body.append(item);
   }
@@ -4827,7 +4803,7 @@ function renderFilters() {
     const column = document.createElement("select");
     column.innerHTML = [
       '<option value="">Column</option>',
-      ...columns.map((name) => `<option value="${name}">${name}</option>`)
+      ...columns.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
     ].join("");
     column.value = filter.column || "";
     column.addEventListener("change", () => {
@@ -4894,7 +4870,7 @@ function renderFilters() {
 
 function markFilterDraftChanged() {
   const tab = activeTableTab();
-  if (tab) tab.filtersApplied = false;
+  if (tab) tab.filterDirty = true;
 }
 
 function renderFilterControls() {
@@ -4903,7 +4879,8 @@ function renderFilterControls() {
   const menu = $("#filterJoinMenu");
   const checkedCount = state.filters.filter((filter) => filter.enabled !== false).length;
   if (applyButton) {
-    applyButton.disabled = state.filters.length === 0;
+    applyButton.disabled = state.filters.length === 0 || Boolean(activeTableTab()?.loading) || state.mutationBusy;
+    applyButton.innerHTML = activeTableTab()?.filterDirty ? "Apply filters · Changed" : "Apply filters";
     applyButton.title = `Apply ${checkedCount} checked filter${checkedCount === 1 ? "" : "s"} with AND (Cmd+Enter)`;
   }
   menu?.querySelectorAll("[data-filter-join]").forEach((button) => {
@@ -4918,6 +4895,8 @@ function syncFilterBarVisibility() {
   if (!bar) return;
   const tab = activeTableTab();
   const shouldShow = Boolean(tab?.filterBarOpen && state.filters.length > 0);
+  $("#toggleFiltersButton").classList.toggle("active", Boolean(tab?.appliedFilters?.length));
+  $("#toggleFiltersButton").setAttribute("aria-expanded", String(shouldShow));
   bar.hidden = !shouldShow;
   if (!bar.hidden) renderFilters();
   closeFilterJoinMenu();
@@ -4954,6 +4933,7 @@ function addFilter() {
 }
 
 async function removeFilterAt(index = state.filters.length - 1) {
+  if (!canReplaceTableRows() || activeTableTab()?.loading) return;
   if (index < 0 || index >= state.filters.length) return;
   state.filters.splice(index, 1);
   markFilterDraftChanged();
@@ -4963,6 +4943,7 @@ async function removeFilterAt(index = state.filters.length - 1) {
     const tab = activeTableTab();
     if (tab) {
       tab.filtersApplied = false;
+      tab.appliedFilters = [];
       tab.filterBarOpen = false;
     }
     await openTable(state.currentTable.schema, state.currentTable.table, 0, { force: true });
@@ -4994,12 +4975,15 @@ function setFilterJoin(join) {
 }
 
 async function applyFilters(join = state.filterJoin) {
-  if (!state.currentTable) return;
+  if (!state.currentTable || !canReplaceTableRows() || activeTableTab()?.loading) return;
   setFilterJoin(join);
   closeFilterJoinMenu();
   const tab = activeTableTab();
   if (tab) {
-    tab.filtersApplied = state.filters.some((filter) => filter.enabled !== false && filter.column);
+    tab.appliedFilters = cloneFilters(state.filters).filter((filter) => filter.enabled !== false && filter.column);
+    tab.appliedFilterJoin = normalizedFilterJoin(join);
+    tab.filtersApplied = tab.appliedFilters.length > 0;
+    tab.filterDirty = false;
     tab.filterBarOpen = state.filters.length > 0;
   }
   saveActiveTabState();
@@ -5149,7 +5133,8 @@ function updateStructureRowState(row) {
 
 function updateStructureSaveState() {
   const hasChanges = hasStructureChanges();
-  $("#saveStructureButton").disabled = !hasChanges;
+  $("#saveStructureButton").disabled = !hasChanges || state.mutationBusy;
+  $("#discardStructureButton").disabled = !hasChanges || state.mutationBusy;
 }
 
 function hasStructureChanges() {
@@ -5175,7 +5160,7 @@ function commitStructureCellEdit(cell, column, value) {
 }
 
 function openStructureCellEditor(cell, column) {
-  if (column.editable === false) return;
+  if (state.mutationBusy || column.editable === false) return;
   const currentValue = cell.dataset.value || "";
   cell.innerHTML = "";
   const editor = column.type === "boolean" ? document.createElement("select") : document.createElement("input");
@@ -5187,7 +5172,10 @@ function openStructureCellEditor(cell, column) {
     editor.value = currentValue;
     editor.placeholder = column.placeholder || "";
   }
+  let finished = false;
   const finish = (commit = true) => {
+    if (finished) return;
+    finished = true;
     if (commit) commitStructureCellEdit(cell, column, editor.value);
     else commitStructureCellEdit(cell, column, currentValue);
   };
@@ -5267,8 +5255,8 @@ function renderStructure(info = state.currentTableInfo) {
   const editorHead = document.createElement("div");
   editorHead.className = "structure-editor-head";
   editorHead.innerHTML = `
-    <label>Name <input value="${info.table}" readonly /></label>
-    <label>Primary <span class="primary-pill">${info.primaryKey?.join(", ") || "None"}</span></label>
+    <label>Name <input value="${escapeHtml(info.table)}" readonly /></label>
+    <label>Primary <span class="primary-pill">${escapeHtml(info.primaryKey?.join(", ") || "None")}</span></label>
     <label><span data-icon="search"></span><input id="structureColumnSearch" placeholder="Search for column..." /></label>
   `;
   body.append(editorHead);
@@ -5485,41 +5473,35 @@ function openImportDialog() {
 
 async function runImport(event) {
   event.preventDefault();
+  if (state.mutationBusy) return;
   const file = $("#importFile").files?.[0];
   const type = $("#importType").value;
-  if (!file) {
-    $("#importStatus").textContent = "Choose a file first.";
-    return;
-  }
-  const content = await file.text();
-
+  if (!file) { $("#importStatus").textContent = "Choose a file first."; return; }
+  const table = state.currentTable;
+  const config = connectionConfig();
+  const owner = activeConnectionTab();
+  if (type !== "sql" && (!table || !canReplaceTableRows())) return;
+  const submit = $("#importForm [type=submit]");
+  submit.disabled = true;
   try {
+    const content = await file.text();
+    if (activeConnectionTab() !== owner) throw new Error("Connection changed. Open Import again.");
     if (type === "sql") {
-      createSqlTab(content, file.name.replace(/\.sql$/i, "") || `SQL ${state.sqlTabs.length + 1}`);
+      createSqlTab(content, file.name.replace(/\.sql$/i, ""));
       $("#importDialog").close();
-      await runSql(content);
-      return;
-    }
-
-    if (!state.currentTable) {
-      throw new Error("Open the target table before importing CSV or JSON.");
+      await runSql(content); return;
     }
     const rows = type === "json" ? parseJsonRows(content) : parseCsv(content);
-    if (rows.length === 0) throw new Error("No import rows found.");
-
-    $("#importStatus").textContent = `Importing ${rows.length} rows...`;
-    const response = await api("/api/import-rows", {
-      config: connectionConfig(),
-      schema: state.currentTable.schema,
-      table: state.currentTable.table,
-      rows
-    });
+    if (!rows.length) throw new Error("No import rows found.");
+    state.mutationBusy = true;
+    $("#importStatus").textContent = `Importing ${rows.length} rows into ${table.schema}.${table.table}…`;
+    const response = await api("/api/import-rows", { config, schema: table.schema, table: table.table, rows });
+    state.mutationBusy = false;
     $("#importDialog").close();
-    await openTable(state.currentTable.schema, state.currentTable.table, state.currentOffset, { force: true });
+    await openTable(table.schema, table.table, table.offset, { force: true });
     showToast(`Imported ${response.data.inserted} rows.`);
-  } catch (error) {
-    $("#importStatus").textContent = error.message;
-  }
+  } catch (error) { $("#importStatus").textContent = error.message; }
+  finally { state.mutationBusy = false; submit.disabled = false; updateQueryControls(); }
 }
 
 async function copyTableDdl() {
@@ -5650,7 +5632,7 @@ function collectStructureSql() {
       const defaultValue = rowValue(row, "default_value");
       const foreignKey = rowValue(row, "foreign_key");
       const comment = rowValue(row, "comment");
-      if (!name || !type) return;
+      if (!name || !type) throw new Error("Each column needs a name and data type. Complete or discard the draft.");
       if (!existing) {
         const parts = [`ALTER TABLE ${tableSql} ADD COLUMN ${quoteIdentJs(name)} ${type}`];
         if (defaultValue) parts.push(`DEFAULT ${defaultValue}`);
@@ -5684,6 +5666,19 @@ function collectStructureSql() {
       if (nullable !== original.nullable) {
         statements.push(`ALTER TABLE ${tableSql} ALTER COLUMN ${quoteIdentJs(currentName)} ${nullable ? "DROP" : "SET"} NOT NULL;`);
       }
+      for (const [kind, next, before] of [["c", check, original.check], ["f", foreignKey, original.foreign_key]]) {
+        if ((next || "") === (before || "")) continue;
+        const constraints = (info.constraints || []).filter((constraint) => constraint.type === kind && (constraint.columns || []).includes(original.name));
+        if (constraints.some((constraint) => constraint.columns.length > 1)) throw new Error("Use a SQL tab to change a constraint spanning multiple columns.");
+        for (const constraint of constraints) statements.push(`ALTER TABLE ${tableSql} DROP CONSTRAINT ${quoteIdentJs(constraint.name)};`);
+        if (!next) continue;
+        if (kind === "c") statements.push(`ALTER TABLE ${tableSql} ADD CHECK (${next.replace(/^CHECK\s*\((.*)\)$/is, "$1")});`);
+        else {
+          const target = parseForeignKeyTarget(next);
+          if (!target) throw new Error("Use schema.table(column) for a foreign key.");
+          statements.push(`ALTER TABLE ${tableSql} ADD FOREIGN KEY (${quoteIdentJs(currentName)}) REFERENCES ${qualifiedJs(target.schema, target.table)} (${target.columns.map(quoteIdentJs).join(", ")});`);
+        }
+      }
       if ((comment || "") !== (original.comment || "")) {
         statements.push(`COMMENT ON COLUMN ${tableSql}.${quoteIdentJs(currentName)} IS ${comment ? quoteLiteralJs(comment) : "NULL"};`);
       }
@@ -5704,7 +5699,7 @@ function collectStructureSql() {
     if (kind === "index") {
       const name = rowValue(row, "name");
       const definition = indexDefinitionFromRow(row, tableSql);
-      if (!definition) return;
+      if (!definition) throw new Error("Each index needs a name and at least one column.");
       const changed = ["name", "index_algorithm", "is_unique", "column_name", "condition", "include"].some((key) => (
         rowValue(row, key) !== original[key]
       ));
@@ -5714,6 +5709,8 @@ function collectStructureSql() {
       if (!existing || changed) {
         statements.push(definition.endsWith(";") ? definition : `${definition};`);
       }
+      const comment = rowValue(row, "comment");
+      if ((comment || "") !== (original.comment || "")) statements.push(`COMMENT ON INDEX ${qualifiedJs(info.schema, name)} IS ${comment ? quoteLiteralJs(comment) : "NULL"};`);
     }
   });
 
@@ -5721,29 +5718,31 @@ function collectStructureSql() {
 }
 
 async function saveStructureChanges() {
-  const sql = collectStructureSql();
-  if (!sql.trim()) {
-    showToast("No structure changes to save.");
-    return;
-  }
-  setBusy("Saving structure");
+  if (state.mutationBusy) return;
+  document.activeElement?.blur();
   try {
+    const sql = collectStructureSql();
+    if (!sql.trim()) { showToast("No structure changes to save."); return; }
+    state.mutationBusy = true;
+    updateStructureSaveState(); updateQueryControls();
+    setBusy("Saving structure…");
     await api("/api/query", { config: connectionConfig(), sql });
-    await refreshSchema();
-    if (state.currentTable) {
-      state.currentTableInfo = state.catalog?.tables?.[tableKey(state.currentTable.schema, state.currentTable.table)] || state.currentTableInfo;
-      const tab = activeTableTab();
-      if (tab) tab.tableInfo = state.currentTableInfo;
-      renderStructure(state.currentTableInfo);
-    }
+    // DDL has succeeded. Clear the saved draft before refreshing metadata so a
+    // metadata failure cannot tempt the user to apply the same migration twice.
+    $$("#structureBody tr[data-kind]").forEach((row) => {
+      const original = JSON.parse(row.dataset.originalJson || "{}");
+      row.querySelectorAll("[data-key]").forEach((cell) => { original[cell.dataset.key] = rowValue(row, cell.dataset.key); });
+      row.dataset.originalJson = JSON.stringify(original); row.dataset.existing = "true";
+      row.classList.remove("structure-row-changed", "pending-insert-row");
+    });
+    await refreshSchema({ rethrow: true });
+    state.currentTableInfo = catalogTableInfo(state.currentTable.schema, state.currentTable.table);
+    if (activeTableTab()) activeTableTab().tableInfo = state.currentTableInfo;
+    renderStructure(state.currentTableInfo);
     saveActiveConnectionTabState();
-    showStructureMode();
-    setReady("Structure saved");
-    showToast("Structure changes saved.");
-  } catch (error) {
-    setReady("Structure save failed");
-    showToast(error.message, "error");
-  }
+    showToast("Structure changes saved."); setReady("Structure saved");
+  } catch (error) { showToast(error.message, "error"); setReady("Check structure save status"); }
+  finally { state.mutationBusy = false; updateStructureSaveState(); updateQueryControls(); }
 }
 
 function openTypeEditor(typeInfo) {
@@ -5810,7 +5809,7 @@ function syncResultRowSelectionClasses() {
 
 function selectResultRow(rowIndex, mode) {
   const result = activeResult();
-  const orderedIndexes = (result?.rows || []).map((_, index) => index);
+  const orderedIndexes = (result?.rows || []).map((row, index) => ({ row, index })).filter(({ row }) => rowMatches(result.fields, row, activeSqlTab()?.resultSearch || "")).map(({ index }) => index);
   state.activeGridSource = "result";
   state.resultSelectionAnchorIndex = nextSelectionAnchor(
     state.resultSelectionAnchorIndex,
@@ -5832,160 +5831,151 @@ function renderResults() {
   const tabs = $("#resultTabs");
   const body = $("#resultsBody");
   const sqlTab = activeSqlTab();
-  const resultSets = sqlTab?.resultSets || [];
-  const activeResultIndex = sqlTab?.activeResultIndex || 0;
-  const view = sqlTab?.resultView || "data";
-  tabs.innerHTML = "";
-  body.innerHTML = "";
-  [
-    ["data", "Data"],
-    ["message", "Message"],
-    ["chart", "Chart"]
-  ].forEach(([mode, label]) => {
-    const tab = document.createElement("button");
-    tab.className = `result-tab ${view === mode ? "active" : ""}`;
-    tab.type = "button";
-    tab.textContent = label;
-    tab.addEventListener("click", () => {
-      sqlTab.resultView = mode;
-      renderResults();
-    });
-    tabs.append(tab);
-  });
-
-  const result = resultSets[activeResultIndex] || resultSets[0];
-  const canExport = view === "data" && Boolean(result?.fields?.length);
+  if (!sqlTab) return;
+  const results = sqlTab.resultSets || [];
+  const result = results[sqlTab.activeResultIndex] || results[0];
+  const view = sqlTab.resultView || "data";
+  tabs.replaceChildren(); body.replaceChildren();
+  for (const [mode, label] of [["data", "Data"], ["message", "Messages"], ["chart", "Chart"]]) {
+    const button = menuButton(label, () => { sqlTab.resultView = mode; renderResults(); });
+    button.className = `result-tab ${mode === view ? "active" : ""}`;
+    button.setAttribute("aria-pressed", String(mode === view));
+    tabs.append(button);
+  }
+  $("#resultSearch").value = sqlTab.resultSearch || "";
+  $("#resultSearch").hidden = view !== "data";
+  const canExport = Boolean(result?.fields?.length);
   $("#exportResultCsvButton").disabled = !canExport;
   $("#exportResultJsonButton").disabled = !canExport;
-  $("#resultElapsed").textContent = result?.elapsedMs ? formatDuration(result.elapsedMs) : "No query";
-
-  if (view === "message") {
-    const messages = [...(state.queryMessages || [])]
-      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
-    $("#resultMeta").textContent = `${messages.length} messages`;
-    if (messages.length === 0) {
-      body.innerHTML = '<div class="empty-state">No messages yet.</div>';
-      return;
-    }
-    const log = document.createElement("div");
-    log.className = "message-log";
-    for (const message of messages) {
-      const item = document.createElement("div");
-      item.className = `message-item ${message.status === "error" ? "error" : ""}`;
-      const meta = document.createElement("div");
-      meta.className = "message-meta";
-      meta.textContent = `${formatLogTime(message.createdAt)}  ${message.source || "SQL"}  ${message.elapsedMs !== null && message.elapsedMs !== undefined ? formatDuration(message.elapsedMs) : ""}${message.rowCount !== null && message.rowCount !== undefined ? `  ${message.rowCount} row${message.rowCount === 1 ? "" : "s"}` : ""}`;
-      const pre = document.createElement("pre");
-      pre.textContent = message.error || message.sql || "(no SQL)";
-      item.append(meta, pre);
-      log.append(item);
-    }
-    body.append(log);
-    body.scrollTop = body.scrollHeight;
-    return;
-  }
-
-  if (view === "chart") {
-    $("#resultMeta").textContent = "Chart";
-    body.innerHTML = '<div class="empty-state">Chart view is planned.</div>';
-    return;
-  }
-
-  if (resultSets.length === 0) {
-    $("#resultMeta").textContent = "No results";
-    body.innerHTML = '<div class="empty-state">Run SQL to view rows.</div>';
-    return;
-  }
-
-  $("#resultMeta").textContent = `${result.rowCount ?? result.rows?.length ?? 0} rows`;
-  const wrapper = document.createElement("div");
-  wrapper.className = "table-scroll";
-  const resultTable = document.createElement("table");
-  if (!result.fields?.length) {
-    body.innerHTML = `<div class="empty-state">${result.command || "Query"} completed.</div>`;
-    return;
-  }
-
-  const thead = document.createElement("thead");
-  const headRow = document.createElement("tr");
-  result.fields.forEach((field) => {
-    const th = document.createElement("th");
-    th.textContent = field.name;
-    headRow.append(th);
-  });
-  thead.append(headRow);
-
-  const tbody = document.createElement("tbody");
-  result.rows.forEach((row, rowIndex) => {
-    const tr = document.createElement("tr");
-    tr.className = state.selectedResultRows.has(rowIndex) ? "selected-row" : "";
-    tr.addEventListener("mousedown", (event) => {
-      if (event.button !== 0) return;
-      if (event.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
-      event.preventDefault();
-      const mode = selectionModeFromEvent(event);
-      selectResultRow(rowIndex, mode);
-      state.dragSelection = mode.startsWith("range") ? null : { source: "result" };
-    });
-    tr.addEventListener("mouseenter", () => {
-      if (state.dragSelection?.source !== "result") return;
-      selectResultRow(rowIndex, "add");
-    });
-    tr.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
-      state.activeGridSource = "result";
-      if (!state.selectedResultRows.has(rowIndex)) {
-        state.selectedResultRows = new Set([rowIndex]);
-        state.resultSelectionAnchorIndex = rowIndex;
-      }
-      renderResults();
-      openGridContextMenu(event, "result");
-    });
-    tr.dataset.rowIndex = String(rowIndex);
-    result.fields.forEach((field) => {
-      const td = document.createElement("td");
-      const value = row[field.name];
-      td.textContent = cellValue(value);
-      td.title = fullValue(value);
-      tr.append(td);
-    });
-    tbody.append(tr);
-  });
-  resultTable.append(thead, tbody);
-  wrapper.append(resultTable);
-  if (resultSets.length > 1) {
-    const switcher = document.createElement("div");
-    switcher.className = "result-set-switcher";
-    resultSets.forEach((set, index) => {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = `result-set-button ${index === activeResultIndex ? "active" : ""}`;
-      button.textContent = set.command || `Result ${index + 1}`;
-      button.addEventListener("click", () => {
-        sqlTab.activeResultIndex = index;
-        state.selectedResultRows = new Set();
-        state.resultSelectionAnchorIndex = null;
-        syncActiveSqlResultState(sqlTab);
-        renderResults();
+  $("#resultElapsed").textContent = result?.elapsedMs != null ? formatDuration(result.elapsedMs) : "No query";
+  if (results.length > 1 && view !== "message") {
+    const switcher = document.createElement("div"); switcher.className = "result-set-switcher";
+    results.forEach((set, index) => {
+      const button = menuButton(`${index + 1}. ${set.command || "Result"} · ${set.rowCount ?? set.rows?.length ?? 0} rows`, () => {
+        sqlTab.activeResultIndex = index; sqlTab.resultSearch = "";
+        state.selectedResultRows = new Set(); state.resultSelectionAnchorIndex = null;
+        syncActiveSqlResultState(sqlTab); renderResults();
       });
+      button.className = `result-set-button ${index === sqlTab.activeResultIndex ? "active" : ""}`;
+      button.setAttribute("aria-pressed", String(index === sqlTab.activeResultIndex));
       switcher.append(button);
     });
     body.append(switcher);
   }
-  body.append(wrapper);
+  if (view === "message") {
+    const messages = sqlTab.messages?.length ? sqlTab.messages : state.queryMessages;
+    $("#resultMeta").textContent = `${messages.length} messages`;
+    if (!messages.length) { body.innerHTML = '<div class="empty-state">Query status and errors will appear here.</div>'; return; }
+    const log = document.createElement("div"); log.className = "message-log";
+    for (const message of messages) {
+      const item = document.createElement("div"); item.className = `message-item ${message.status === "error" ? "error" : ""}`;
+      const meta = document.createElement("div"); meta.className = "message-meta";
+      meta.textContent = `${formatLogTime(message.createdAt)} · ${message.source} · ${message.elapsedMs != null ? formatDuration(message.elapsedMs) : ""}${message.rowCount != null ? ` · ${message.rowCount} rows` : ""}`;
+      const pre = document.createElement("pre"); pre.textContent = message.error || message.sql;
+      item.append(meta, pre); log.append(item);
+    }
+    body.append(log); return;
+  }
+  if (!result) {
+    $("#resultMeta").textContent = "No results";
+    const empty = document.createElement("div"); empty.className = "empty-state";
+    empty.textContent = activeConnection() ? "Run SQL with Cmd/Ctrl+Enter. Your draft is saved locally." : "Add a PostgreSQL connection to run queries. You can draft SQL now.";
+    if (!activeConnection()) { const add = menuButton("New connection", () => openConnectionDialog()); add.className = "primary-button"; empty.append(document.createElement("br"), add); }
+    body.append(empty); return;
+  }
+  $("#resultMeta").textContent = `${result.rowCount ?? result.rows?.length ?? 0} rows`;
+  if (view === "chart") { renderResultChart(body, result, sqlTab); return; }
+  if (!result.fields?.length) {
+    const done = document.createElement("div"); done.className = "empty-state";
+    done.textContent = `${result.command || "Query"} completed · ${result.rowCount ?? 0} rows affected.`;
+    body.append(done); return;
+  }
+  const wrapper = document.createElement("div"); wrapper.className = "table-scroll";
+  const table = document.createElement("table"); table.setAttribute("aria-label", "SQL result rows");
+  const header = renderGridHeader(table, result.fields, result, (th, field) => {
+    th.textContent = field.name;
+    th.title = field.name;
+  });
+  const tbody = document.createElement("tbody");
+  const visible = result.rows.map((row, rowIndex) => ({ row, rowIndex })).filter(({ row }) => rowMatches(result.fields, row, sqlTab.resultSearch || ""));
+  visible.forEach(({ row, rowIndex }, visibleIndex) => {
+    const tr = document.createElement("tr"); tr.dataset.rowIndex = String(rowIndex);
+    tr.className = state.selectedResultRows.has(rowIndex) ? "selected-row" : "";
+    tr.addEventListener("mousedown", (event) => {
+      if (event.button !== 0 || event.target.closest("button, input, textarea, select")) return;
+      event.preventDefault(); selectResultRow(rowIndex, selectionModeFromEvent(event));
+      state.dragSelection = event.shiftKey ? null : { source: "result", mode: "add" };
+    });
+    tr.addEventListener("mouseenter", () => { if (state.dragSelection?.source === "result") selectResultRow(rowIndex, "add"); });
+    tr.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.target.closest("button")) return;
+      event.target.closest("td")?.focus({ preventScroll: true });
+      if (event.detail === 1) toggleExpandedRow(tr, row, result.fields, "result");
+    });
+    tr.addEventListener("contextmenu", (event) => {
+      event.preventDefault(); state.activeGridSource = "result";
+      if (!state.selectedResultRows.has(rowIndex)) selectResultRow(rowIndex, "single");
+      openGridContextMenu(event, "result", row);
+    });
+    result.fields.forEach((field, columnIndex) => {
+      const td = document.createElement("td"); td.dataset.column = field.name;
+      td.tabIndex = visibleIndex === 0 && columnIndex === 0 ? 0 : -1;
+      td.textContent = cellValue(row[field.name]);
+      td.title = `${field.name} · Click or press Enter to expand full row`;
+      td.addEventListener("keydown", (event) => handleCellNavigation(event, td, tr, row, result.fields, "result"));
+      tr.append(td);
+    });
+    tbody.append(tr);
+  });
+  if (!visible.length) appendGridEmpty(tbody, result.fields.length, sqlTab.resultSearch ? "No matching result rows." : "Query completed successfully with zero rows.", sqlTab.resultSearch ? () => { sqlTab.resultSearch = ""; renderResults(); } : null);
+  if (sqlTab.resultSearch) $("#resultMeta").textContent = `${visible.length} of ${result.rows.length} rows`;
+  table.append(...header, tbody); wrapper.append(table); body.append(wrapper);
+}
+
+function renderResultChart(body, result, tab) {
+  const panel = document.createElement("div"); panel.className = "result-chart";
+  const numeric = result.fields.filter((field) => result.rows.some((row) => row[field.name] != null && row[field.name] !== "" && typeof row[field.name] !== "boolean" && Number.isFinite(Number(row[field.name]))));
+  if (!numeric.length) { panel.className = "empty-state"; panel.textContent = "Return a numeric column to plot a bar chart. Example: SELECT category, count(*) FROM … GROUP BY category;"; body.append(panel); return; }
+  const metric = numeric.find((field) => field.name === tab.chartMetric) || numeric.find((field) => field.name !== "id") || numeric[0];
+  const labels = result.fields.filter((field) => field.name !== metric.name);
+  const labelField = labels.find((field) => field.name === tab.chartLabel) || labels[0];
+  const controls = document.createElement("div"); controls.className = "chart-controls";
+  for (const [name, fields, selected, prop] of [["Value", numeric, metric, "chartMetric"], ["Label", labels, labelField, "chartLabel"]]) {
+    if (!fields.length) continue;
+    const label = document.createElement("label"); label.textContent = name + " ";
+    const select = document.createElement("select"); select.setAttribute("aria-label", `Chart ${name.toLowerCase()}`);
+    fields.forEach((field) => { const option = document.createElement("option"); option.value = field.name; option.textContent = field.name; select.append(option); });
+    select.value = selected.name;
+    select.addEventListener("change", () => { tab[prop] = select.value; renderResults(); });
+    label.append(select); controls.append(label);
+  }
+  panel.append(controls);
+  const points = result.rows.map((row, index) => ({ label: labelField ? fullValue(row[labelField.name]) : `Row ${index + 1}`, raw: row[metric.name] })).filter((point) => point.raw != null && point.raw !== "" && typeof point.raw !== "boolean" && Number.isFinite(Number(point.raw))).slice(0, 50);
+  const min = Math.min(0, ...points.map((point) => Number(point.raw)));
+  const max = Math.max(0, ...points.map((point) => Number(point.raw)));
+  const span = max - min || 1;
+  const zero = -min / span * 100;
+  const caption = document.createElement("p"); caption.className = "dialog-hint";
+  caption.textContent = `${metric.name} · First ${points.length} numeric rows, in result order · Zero baseline · NULL values omitted`;
+  panel.append(caption);
+  points.forEach((point) => {
+    const row = document.createElement("div"); row.className = "chart-row";
+    const label = document.createElement("span"); label.className = "chart-label"; label.textContent = point.label; label.title = point.label;
+    const track = document.createElement("div"); track.className = "chart-track"; track.setAttribute("aria-hidden", "true");
+    const axis = document.createElement("span"); axis.className = "chart-zero"; axis.style.left = `${zero}%`;
+    const bar = document.createElement("span"); bar.className = `chart-bar ${Number(point.raw) < 0 ? "negative" : ""}`;
+    bar.style.left = `${Number(point.raw) < 0 ? (Number(point.raw) - min) / span * 100 : zero}%`;
+    bar.style.width = `${Math.abs(Number(point.raw)) / span * 100}%`;
+    const value = document.createElement("span"); value.className = "chart-number"; value.textContent = String(point.raw);
+    track.append(axis, bar); row.append(label, track, value); panel.append(row);
+  });
+  body.append(panel);
 }
 
 function selectedSqlStatement() {
   const editor = $("#sqlEditor");
-  if (editor.selectionStart !== editor.selectionEnd) {
-    return editor.value.slice(editor.selectionStart, editor.selectionEnd);
-  }
-  const before = editor.value.slice(0, editor.selectionStart);
-  const after = editor.value.slice(editor.selectionStart);
-  const start = before.lastIndexOf(";") + 1;
-  const endOffset = after.indexOf(";");
-  const end = endOffset === -1 ? editor.value.length : editor.selectionStart + endOffset;
-  return editor.value.slice(start, end);
+  if (editor.selectionStart !== editor.selectionEnd) return editor.value.slice(editor.selectionStart, editor.selectionEnd);
+  return statementAtCursor(editor.value, editor.selectionStart);
 }
 
 function sqlEditorSelection() {
@@ -6007,11 +5997,12 @@ function restoreSqlEditorSelection(selection, options = {}) {
 }
 
 async function runSqlPreservingEditorSelection(sql, selection = sqlEditorSelection()) {
+  const origin = activeSqlTab();
   restoreSqlEditorSelection(selection);
   try {
     await runSql(sql);
   } finally {
-    restoreSqlEditorSelection(selection);
+    if (activeSqlTab() === origin) restoreSqlEditorSelection(selection);
   }
 }
 
@@ -6592,157 +6583,44 @@ function sqlMayChangeSchema(sql) {
 async function runSql(sql) {
   const connection = activeConnection();
   const sqlTab = activeSqlTab();
-  if (!connection) {
-    showToast("Connect first.", "error");
-    return;
-  }
-  if (!sql.trim()) {
-    showToast("SQL is empty.", "error");
-    return;
-  }
+  const owner = activeConnectionTab();
+  if (!connection) { showToast("Connect first.", "error"); return; }
+  if (!sql.trim()) { showToast("SQL is empty.", "error"); return; }
+  if (sqlTab.running || state.mutationBusy) return;
   saveActiveSqlTab();
+  sqlTab.running = true;
+  sqlTab.queryId = uid();
+  const database = connection.database;
+  const current = () => activeConnectionTab() === owner && activeSqlTab() === sqlTab && connection.database === database;
   showSqlMode();
-  setBusy("Running SQL");
+  updateQueryControls();
+  setBusy("Running SQL…");
   try {
-    const response = await api("/api/query", {
-      config: connectionConfig(connection),
-      sql
-    });
-    const targetTab = sqlTab || activeSqlTab();
-    targetTab.resultSets = (response.data.results || []).map((result) => ({
-      ...result,
-      elapsedMs: response.data.elapsedMs
-    }));
-    targetTab.activeResultIndex = 0;
-    targetTab.resultView = "data";
-    state.selectedResultRows = new Set();
-    state.resultSelectionAnchorIndex = null;
-    appendQueryMessage({
-      status: "ok",
-      source: "SQL",
-      sql,
-      elapsedMs: response.data.elapsedMs,
-      rowCount: targetTab.resultSets.reduce((sum, result) => sum + (result.rowCount ?? result.rows?.length ?? 0), 0)
-    }, { targetSqlTab: targetTab });
-    syncActiveSqlResultState(targetTab);
-    renderResults();
-    if (sqlMayChangeSchema(sql)) {
-      await refreshSchema();
-      if (state.currentTableInfo) renderStructure(state.currentTableInfo);
+    const response = await api("/api/query", { config: connectionConfig(connection), sql, queryId: sqlTab.queryId });
+    sqlTab.resultSets = (response.data.results || []).map((result) => ({ ...result, elapsedMs: response.data.elapsedMs }));
+    sqlTab.activeResultIndex = 0;
+    sqlTab.resultView = "data";
+    sqlTab.resultSearch = "";
+    appendQueryMessage({ status: "ok", source: "SQL", sql, elapsedMs: response.data.elapsedMs, rowCount: sqlTab.resultSets.reduce((sum, result) => sum + (result.rowCount ?? result.rows?.length ?? 0), 0) }, { owner, targetSqlTab: sqlTab });
+    if (current()) {
+      state.selectedResultRows = new Set();
+      state.resultSelectionAnchorIndex = null;
+      syncActiveSqlResultState(sqlTab);
+      renderResults();
+      if (sqlMayChangeSchema(sql) && !hasStructureChanges()) { await refreshSchema(); if (current()) renderStructure(state.currentTableInfo); }
+      pushHistory(sql);
+      setReady(`Done in ${formatDuration(response.data.elapsedMs)}`);
     }
-    saveActiveConnectionTabState();
-    pushHistory(sql);
-    setReady(`Done in ${formatDuration(response.data.elapsedMs)}`);
   } catch (error) {
-    const targetTab = sqlTab || activeSqlTab();
-    if (targetTab) targetTab.resultView = "message";
-    appendQueryMessage({
-      status: "error",
-      source: "SQL",
-      sql,
-      error: error.message
-    }, { targetSqlTab: targetTab });
-    renderResults();
-    setReady("Query failed");
-    showToast(error.message, "error", { log: false });
+    sqlTab.resultView = "message";
+    appendQueryMessage({ status: "error", source: "SQL", sql, error: error.message }, { owner, targetSqlTab: sqlTab });
+    if (current()) { renderResults(); setReady("Query stopped or failed"); showToast(error.message, "error", { log: false }); }
+  } finally {
+    sqlTab.running = false;
+    sqlTab.queryId = null;
+    if (current()) updateQueryControls();
+    renderSqlTabs();
   }
-}
-
-function splitSqlStatements(sql) {
-  const statements = [];
-  let start = 0;
-  let i = 0;
-  let single = false;
-  let double = false;
-  let lineComment = false;
-  let blockComment = false;
-  let dollarTag = "";
-
-  while (i < sql.length) {
-    const char = sql[i];
-    const next = sql[i + 1];
-
-    if (lineComment) {
-      if (char === "\n") lineComment = false;
-      i += 1;
-      continue;
-    }
-    if (blockComment) {
-      if (char === "*" && next === "/") {
-        blockComment = false;
-        i += 2;
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (dollarTag) {
-      if (sql.startsWith(dollarTag, i)) {
-        i += dollarTag.length;
-        dollarTag = "";
-        continue;
-      }
-      i += 1;
-      continue;
-    }
-    if (single) {
-      if (char === "'" && next === "'") {
-        i += 2;
-        continue;
-      }
-      if (char === "'") single = false;
-      i += 1;
-      continue;
-    }
-    if (double) {
-      if (char === '"' && next === '"') {
-        i += 2;
-        continue;
-      }
-      if (char === '"') double = false;
-      i += 1;
-      continue;
-    }
-
-    if (char === "-" && next === "-") {
-      lineComment = true;
-      i += 2;
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      blockComment = true;
-      i += 2;
-      continue;
-    }
-    if (char === "'") {
-      single = true;
-      i += 1;
-      continue;
-    }
-    if (char === '"') {
-      double = true;
-      i += 1;
-      continue;
-    }
-    if (char === "$") {
-      const match = sql.slice(i).match(/^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/);
-      if (match) {
-        dollarTag = match[0];
-        i += dollarTag.length;
-        continue;
-      }
-    }
-    if (char === ";") {
-      const statement = sql.slice(start, i).trim();
-      if (statement) statements.push(statement);
-      start = i + 1;
-    }
-    i += 1;
-  }
-
-  const tail = sql.slice(start).trim();
-  if (tail) statements.push(tail);
-  return statements;
 }
 
 function mapSqlOutsideLiterals(sql, transform) {
@@ -7077,6 +6955,10 @@ async function requestSqlGeneration({ range, prompt, sourceValue, previousSugges
     return null;
   }
 
+  const origin = activeSqlTab();
+  if (origin?.generating) return;
+  const owner = activeConnectionTab();
+  origin.generating = true;
   return withButtonLoading(button, async () => {
     setBusy("Generating SQL");
     try {
@@ -7097,7 +6979,7 @@ async function requestSqlGeneration({ range, prompt, sourceValue, previousSugges
       const suggestions = sqlSuggestionsFromResponse(response.data);
       const sql = suggestions[0]?.sql || "";
       if (!sql) throw new Error("OpenAI returned an empty SQL suggestion.");
-      const tab = activeSqlTab();
+      const tab = origin;
       if (tab) {
         tab.generationReview = {
           id: uid(),
@@ -7112,6 +6994,7 @@ async function requestSqlGeneration({ range, prompt, sourceValue, previousSugges
           createdAt: new Date().toISOString()
         };
       }
+      if (activeSqlTab() !== origin || activeConnectionTab() !== owner) return tab?.generationReview;
       renderSqlGenerationReview();
       showSqlMode();
       setReady("Review SQL suggestion");
@@ -7121,7 +7004,7 @@ async function requestSqlGeneration({ range, prompt, sourceValue, previousSugges
       setReady("SQL generation failed");
       showToast(error.message, "error");
       return null;
-    }
+    } finally { origin.generating = false; }
   });
 }
 
@@ -7176,90 +7059,68 @@ function acceptSqlSuggestion() {
 }
 
 async function commitEdits(changes = state.pendingEdits, objectChanges = state.pendingObjectDeletes) {
-  const rowChanges = changes || [];
-  const objectDeletes = objectChanges || [];
-  if (rowChanges.length === 0 && objectDeletes.length === 0) return;
-  if (rowChanges.length > 0 && !state.currentTable) {
-    showToast("Open a table before saving row edits.", "error");
-    return;
-  }
-  setBusy("Committing edits");
+  if (state.mutationBusy) return;
+  const savingAll = changes === state.pendingEdits;
+  document.activeElement?.blur();
+  // Include the editor's final blur value when saving all changes.
+  const rowChanges = savingAll ? [...state.pendingEdits] : [...(changes || [])];
+  const objectDeletes = [...(objectChanges || [])];
+  if (!rowChanges.length && !objectDeletes.length) return;
+  const owner = activeConnectionTab();
+  const tab = activeTableTab();
+  const table = state.currentTable;
+  const config = connectionConfig();
+  if (rowChanges.length && !table) { showToast("Open a table before saving row edits.", "error"); return; }
+  state.mutationBusy = true;
+  updateApplySelectedState(); updateQueryControls();
+  $("#dataGrid").setAttribute("aria-busy", "true");
+  const summaries = [];
   try {
-    let rowSummary = "";
-    let dropped = 0;
-    if (rowChanges.length > 0) {
-      const response = await api("/api/commit-table-edits", {
-        config: connectionConfig(),
-        schema: state.currentTable.schema,
-        table: state.currentTable.table,
-        primaryKey: state.currentTable.primaryKey,
-        changes: rowChanges
-      });
+    if (rowChanges.length) {
+      const response = await api("/api/commit-table-edits", { config, schema: table.schema, table: table.table, primaryKey: table.primaryKey, changes: rowChanges });
       const applied = new Set(rowChanges);
       state.pendingEdits = state.pendingEdits.filter((change) => !applied.has(change));
-      const tab = activeTableTab();
-      if (tab) tab.pendingEdits = [...state.pendingEdits];
-      state.selectedRows = new Set();
-      state.dataSelectionAnchorKey = null;
-      addHistoryEntry("edit", `Save edits on ${state.currentTable.schema}.${state.currentTable.table}`);
-      rowSummary = [
-        response.data.updated ? `${response.data.updated} updated` : "",
-        response.data.inserted ? `${response.data.inserted} inserted` : "",
-        response.data.deleted ? `${response.data.deleted} deleted` : ""
-      ].filter(Boolean).join(", ");
-    }
-    if (objectDeletes.length > 0) {
-      const response = await api("/api/commit-object-deletes", {
-        config: connectionConfig(),
-        changes: objectDeletes
-      });
-      const appliedKeys = new Set(objectDeletes.map((change) => change.objectKey));
-      state.pendingObjectDeletes = state.pendingObjectDeletes.filter((change) => !appliedKeys.has(change.objectKey));
-      state.selectedObjectKeys = new Set([...state.selectedObjectKeys].filter((key) => !appliedKeys.has(key)));
-      if (state.currentTable && appliedKeys.has(tableKey(state.currentTable.schema, state.currentTable.table))) {
-        state.currentTable = null;
-        state.currentTableInfo = null;
-        state.selectedTableKey = null;
-        state.tableTabs = state.tableTabs.filter((tabItem) => !appliedKeys.has(tabItem.id));
-        state.activeTableTabId = state.tableTabs[0]?.id || null;
-        renderDataTabs();
-        renderDataGrid(null);
-        renderStructure();
+      tab.pendingEdits = [...state.pendingEdits];
+      const removedKeys = new Set(rowChanges.filter((change) => change.action?.startsWith("delete")).map((change) => change.rowKey));
+      table.rows = table.rows.filter((row, index) => !removedKeys.has(dataRowKey(row, index, table)));
+      for (const row of table.rows) {
+        const rowKey = dataRowKey(row, table.rows.indexOf(row), table);
+        const appliedToRow = rowChanges.filter((change) => change.rowKey === rowKey);
+        if (!appliedToRow.length) continue;
+        const snapshot = structuredClone(originalRows.get(row) || row);
+        for (const change of appliedToRow) if (change.column) snapshot[change.column] = change.value;
+        if (appliedToRow.some((change) => change.action === "insert")) { delete row.__pendingInsert; delete snapshot.__pendingInsert; }
+        originalRows.set(row, snapshot);
       }
-      const tab = activeConnectionTab();
-      if (tab) tab.pendingObjectDeletes = [...state.pendingObjectDeletes];
-      dropped = response.data.dropped || 0;
-      addHistoryEntry("edit", `Drop ${dropped} database object${dropped === 1 ? "" : "s"}`);
+      summaries.push(`${response.data.updated} updated, ${response.data.inserted} inserted, ${response.data.deleted} deleted`);
     }
-    updateApplySelectedState();
-    if (rowChanges.length > 0 && state.currentTable) {
-      await openTable(state.currentTable.schema, state.currentTable.table, state.currentOffset, { force: true });
-    }
-    if (objectDeletes.length > 0) {
+    if (objectDeletes.length) {
+      const response = await api("/api/commit-object-deletes", { config, changes: objectDeletes });
+      const keys = new Set(objectDeletes.map((change) => change.objectKey));
+      state.pendingObjectDeletes = state.pendingObjectDeletes.filter((change) => !keys.has(change.objectKey));
+      owner.pendingObjectDeletes = [...state.pendingObjectDeletes];
+      state.tableTabs = state.tableTabs.filter((item) => !keys.has(item.id));
+      owner.tableTabs = state.tableTabs;
+      if (keys.has(state.activeTableTabId)) {
+        state.activeTableTabId = null; state.currentTable = null; state.currentTableInfo = null; state.pendingEdits = [];
+        renderDataGrid(null); renderStructure();
+      }
+      summaries.push(`${response.data.dropped} objects dropped`);
       await refreshSchema();
     }
-    const summary = [
-      rowSummary,
-      dropped ? `${dropped} dropped` : ""
-    ].filter(Boolean).join(", ") || "0 changed";
-    showToast(`Committed ${summary}.`);
+    showToast(`Saved: ${summaries.join(" · ")}.`);
+    setReady("Changes saved");
   } catch (error) {
-    setReady("Commit failed");
-    const hadDelete = rowChanges.some((change) => ["delete", "deleteCascade", "deleteIgnoreFk"].includes(change.action));
-    if (hadDelete && state.currentTable) {
-      state.pendingEdits = state.pendingEdits.filter((change) => !["delete", "deleteCascade", "deleteIgnoreFk"].includes(change.action));
-      const tab = activeTableTab();
-      if (tab) tab.pendingEdits = [...state.pendingEdits];
-      await openTable(state.currentTable.schema, state.currentTable.table, state.currentOffset, { force: true, skipHistory: true });
-    }
-    if (objectDeletes.length > 0) {
-      const attempted = new Set(objectDeletes.map((change) => change.objectKey));
-      state.pendingObjectDeletes = state.pendingObjectDeletes.filter((change) => !attempted.has(change.objectKey));
-      const tab = activeConnectionTab();
-      if (tab) tab.pendingObjectDeletes = [...state.pendingObjectDeletes];
-      await refreshSchema();
-    }
-    showToast(error.message, "error");
+    setReady("Save failed · Pending changes kept");
+    showToast(`${summaries.length ? `Already saved: ${summaries.join(" · ")}. ` : ""}${error.message} Pending changes were kept.`, "error");
+  } finally {
+    state.mutationBusy = false;
+    $("#dataGrid").setAttribute("aria-busy", "false");
+    if (state.currentTable) renderDataGrid(state.currentTable, true);
+    updateApplySelectedState(); updateQueryControls(); renderDataTabs(); saveActiveConnectionTabState();
+  }
+  if (summaries.length && !state.pendingEdits.length && state.currentTable === table && rowChanges.length) {
+    await openTable(table.schema, table.table, table.offset, { force: true, skipHistory: true });
   }
 }
 
@@ -7275,6 +7136,7 @@ function saveSettings(event) {
     rememberSecrets: $("#rememberSecrets").checked
   };
   saveSettingsState();
+  saveConnections();
   renderSqlGenerationMenu();
   showToast("Settings saved.");
 }
@@ -7291,7 +7153,7 @@ function hydrateSettings() {
 }
 
 function bindEvents() {
-  $$(".rail-button").forEach((button) => {
+  $$(".rail-button[data-view]").forEach((button) => {
     button.addEventListener("click", () => setView(button.dataset.view));
   });
   $("#newConnectionButton").addEventListener("click", () => openConnectionDialog());
@@ -7366,7 +7228,7 @@ function bindEvents() {
   $("#structureModeButton").addEventListener("click", showStructureMode);
   $("#addStructureIndexButton").addEventListener("click", () => addStructureDraft("index"));
   $("#addStructureColumnButton").addEventListener("click", () => addStructureDraft("column"));
-  $("#structureTriggersButton").addEventListener("click", () => showToast("Trigger editing is planned."));
+  $("#structureTriggersButton").addEventListener("click", () => { if (state.currentTable) createSqlTab(`SELECT trigger_name, event_manipulation, action_timing, action_statement FROM information_schema.triggers WHERE event_object_schema = ${quoteLiteralJs(state.currentTable.schema)} AND event_object_table = ${quoteLiteralJs(state.currentTable.table)};`, "Table triggers"); });
   $("#structureBottomInfoButton").addEventListener("click", openTableInfo);
   preserveSqlEditorSelectionOnMouseDown($("#runCurrentButton"));
   preserveSqlEditorSelectionOnMouseDown($("#runAllButton"));
@@ -7457,10 +7319,12 @@ function bindEvents() {
   });
   $$("dialog").forEach((dialog) => {
     dialog.addEventListener("click", (event) => {
-      if (event.target === dialog) dialog.close();
+      const rect = dialog.getBoundingClientRect();
+      if (event.target === dialog && (event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom)) dialog.close();
     });
   });
   $("#clearHistoryButton").addEventListener("click", () => {
+    if (state.history.length && !confirm("Clear all query history?")) return;
     state.history = [];
     save(storageKeys.history, state.history);
     renderHistory();
@@ -7477,8 +7341,7 @@ function bindEvents() {
       $("#connectionFormStatus").textContent = "Fill the required fields.";
       return;
     }
-    upsertConnection(connection);
-    $("#connectionDialog").close();
+    if (upsertConnection(connection)) $("#connectionDialog").close();
   });
   $("#connTag").addEventListener("input", () => {
     applyStoredTagColorToForm();
@@ -7558,70 +7421,8 @@ function bindEvents() {
   $("#sqlEditor").addEventListener("focus", renderSqlAutocompleteGhost);
   $("#sqlEditor").addEventListener("blur", renderSqlAutocompleteGhost);
   $("#sqlEditor").addEventListener("scroll", renderSqlAutocompleteGhost);
-  document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") closeSqlGenerationMenu();
-    if (event.key === "Escape") closeFavoriteMenu();
-    if (event.key === "Escape") closeSqlTabMenu();
-    if (event.key === "Escape") closeSchemaCreateMenu();
-    if (event.key === "Escape" && state.openConnectionMenuId) {
-      closeConnectionMenu();
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "w") {
-      event.preventDefault();
-      closeFocusedTabOrWindow();
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "t") {
-      event.preventDefault();
-      createFocusedTab();
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "a" && !isTextEditingTarget(event.target)) {
-      const handled = selectAllRowsForCurrentContext(event);
-      if (handled) {
-        event.preventDefault();
-        return;
-      }
-    }
-    if (handleGridKeyboardShortcut(event)) return;
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f" && !$("#dataPane").hidden) {
-      event.preventDefault();
-      toggleFilterBar(true, { ensureRow: true });
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !$("#dataPane").hidden && !$("#filterBar").hidden) {
-      event.preventDefault();
-      applyFilters(event.shiftKey ? "or" : "and");
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "r" && !$("#dataPane").hidden) {
-      event.preventDefault();
-      refreshCurrentDataTable();
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s" && !$("#structurePane").hidden && hasStructureChanges()) {
-      event.preventDefault();
-      saveStructureChanges();
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s" && (state.pendingEdits.length > 0 || state.pendingObjectDeletes.length > 0)) {
-      event.preventDefault();
-      commitEdits();
-    }
-    if (event.key === "Delete" && !isTextEditingTarget(event.target)) {
-      if (!$("#dataPane").hidden && activeDataSelection().length > 0) {
-        event.preventDefault();
-        markSelectedRowsForDelete({ cascade: false, ignoreFk: false });
-        return;
-      }
-      if ($("#connectionsPanel").classList.contains("active") && activeObjectSelection().length > 0) {
-        event.preventDefault();
-        markSelectedObjectsForDelete({ cascade: false, ignoreFk: false });
-      }
-    }
-  });
-  window.desktopApi?.onRefreshDataShortcut?.(() => refreshCurrentDataTable());
-  window.desktopApi?.onCloseTabShortcut?.(() => closeFocusedTabOrWindow());
-  window.desktopApi?.onNewTabShortcut?.(() => createFocusedTab());
+  document.addEventListener("keydown", handleWorkspaceKeydown);
+  window.desktopApi?.onAppShortcut?.((shortcut) => handleWorkspaceKeydown({ ...shortcut, key: shortcut.key, metaKey: true, ctrlKey: false, defaultPrevented: false, preventDefault() {}, target: document.activeElement }));
   document.addEventListener("pointerdown", (event) => {
     if (!event.target.closest("#gridContextMenu")) closeGridContextMenu();
     if (!event.target.closest("#filterJoinMenu") && !event.target.closest("#filterJoinMenuButton")) closeFilterJoinMenu();
@@ -7659,14 +7460,14 @@ function bindResizers() {
   document.addEventListener("mousemove", (event) => {
     if (!resizing) return;
     if (resizing === "sidebar") {
-      const width = Math.min(Math.max(event.clientX - 52, 230), 520);
+      const width = Math.min(Math.max(event.clientX - $(".rail").getBoundingClientRect().right, 230), 520);
       document.documentElement.style.setProperty("--sidebar-width", `${width}px`);
     } else if (resizing === "inspector") {
       const appWidth = window.innerWidth;
       const width = Math.min(Math.max(appWidth - event.clientX, 240), 620);
       document.documentElement.style.setProperty("--inspector-width", `${width}px`);
     } else {
-      const height = Math.min(Math.max(event.clientY - 49, 180), window.innerHeight - 190);
+      const height = Math.min(Math.max(event.clientY - $(".toolbar").getBoundingClientRect().bottom, 180), window.innerHeight - 190);
       document.documentElement.style.setProperty("--workspace-top-height", `${height}px`);
     }
   });
@@ -7674,6 +7475,402 @@ function bindResizers() {
     resizing = null;
     document.body.classList.remove("resizing");
   });
+}
+
+const originalRows = new WeakMap();
+const rowKeys = new WeakMap();
+function rememberOriginalRow(row) {
+  if (row && !originalRows.has(row)) originalRows.set(row, structuredClone(row));
+}
+
+async function copyValue(value) {
+  try { await writeClipboard(fullValue(value)); showToast("Value copied."); }
+  catch (error) { showToast(`Could not copy: ${error.message}`, "error"); }
+}
+
+function appendGridEmpty(tbody, columns, message, clear = null) {
+  const tr = document.createElement("tr");
+  const td = document.createElement("td");
+  td.colSpan = Math.max(columns, 1);
+  td.className = "grid-empty";
+  td.textContent = message;
+  if (clear) { const button = menuButton("Clear page search", clear); button.className = "tool-button"; td.append(button); }
+  tr.append(td);
+  tbody.append(tr);
+}
+
+function toggleExpandedRow(tr, row, fields, source, force) {
+  const open = force ?? !tr.classList.contains("expanded-row");
+  tr.classList.toggle("expanded-row", open);
+  tr.setAttribute("aria-expanded", String(open));
+  if (tr.nextElementSibling?.classList.contains("row-detail")) tr.nextElementSibling.remove();
+  if (open) updateExpandedRow(tr, row, fields, source);
+}
+
+function updateExpandedRow(tr, row, fields, source) {
+  if (!tr?.classList.contains("expanded-row")) return;
+  if (tr.nextElementSibling?.classList.contains("row-detail")) tr.nextElementSibling.remove();
+  const detail = document.createElement("tr");
+  detail.className = "row-detail";
+  const cell = document.createElement("td");
+  cell.colSpan = fields.length;
+  const panel = document.createElement("section");
+  panel.className = "row-detail-panel";
+  panel.setAttribute("aria-label", "Full row details");
+  const header = document.createElement("div");
+  header.className = "row-detail-header";
+  const label = document.createElement("strong");
+  label.textContent = "Full row";
+  const close = menuButton("Collapse row · Esc", () => { toggleExpandedRow(tr, row, fields, source, false); tr.querySelector("td")?.focus(); });
+  close.className = "tool-button";
+  header.append(label, close);
+  panel.append(header);
+  fields.forEach((field) => {
+    const item = document.createElement("div");
+    item.className = "row-detail-field";
+    const head = document.createElement("div");
+    head.className = "row-detail-label";
+    const name = document.createElement("strong");
+    name.textContent = field.name;
+    const copy = menuButton("Copy", () => void copyValue(row[field.name]));
+    copy.className = "tool-button";
+    copy.setAttribute("aria-label", `Copy ${field.name}`);
+    head.append(name);
+    const actions = document.createElement("div");
+    actions.className = "row-detail-actions";
+    actions.append(copy);
+    const value = document.createElement("pre");
+    value.className = row[field.name] == null ? "null-value" : "";
+    value.textContent = row[field.name] === "" ? "(empty string)" : fullValue(row[field.name]);
+    if (source === "data" && !state.mutationBusy && !row.__pendingDelete && (state.currentTable?.primaryKey?.length || row.__pendingInsert)) {
+      const edit = menuButton("Edit", () => {
+        const target = Array.from(tr.cells).find((td) => td.dataset.column === field.name);
+        const index = state.currentTable.rows.indexOf(row);
+        openTextCellInputEditor(target, field, row, index, dataRowKey(row, index), rowPkValues(row));
+      });
+      edit.className = "tool-button";
+      edit.setAttribute("aria-label", `Edit ${field.name}`);
+      const setNull = menuButton("Set NULL", () => {
+        const index = state.currentTable.rows.indexOf(row);
+        recordCellEdit({ row, rowIndex: index, rowKey: dataRowKey(row, index), pkValues: rowPkValues(row), column: field.name, value: null });
+        const target = Array.from(tr.cells).find((td) => td.dataset.column === field.name);
+        renderCellValue(target, field, row, cellValue(null));
+        target.classList.add("changed");
+        updateExpandedRow(tr, row, fields, source);
+      });
+      setNull.className = "tool-button";
+      setNull.setAttribute("aria-label", `Set ${field.name} to NULL`);
+      actions.append(edit, setNull);
+    }
+    item.append(head, value, actions);
+    panel.append(item);
+  });
+  cell.append(panel);
+  detail.append(cell);
+  detail.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") { event.preventDefault(); toggleExpandedRow(tr, row, fields, source, false); tr.querySelector("td")?.focus(); }
+  });
+  tr.after(detail);
+}
+
+function focusAdjacentCell(cell, dx, dy) {
+  const row = cell.closest("tr");
+  const rows = Array.from(row.parentElement.children).filter((item) => item.matches("tr[data-row-key], tr[data-row-index]"));
+  let y = rows.indexOf(row) + dy;
+  let x = Array.from(row.cells).indexOf(cell) + dx;
+  if (x >= row.cells.length) { x = 0; y++; }
+  if (x < 0) { x = row.cells.length - 1; y--; }
+  const target = rows[y]?.cells[x];
+  if (target) {
+    cell.tabIndex = -1;
+    target.tabIndex = 0;
+    const targetRow = rows[y];
+    if (targetRow.dataset.rowKey) {
+      const item = visibleDataGridItems(state.currentTable).find((item) => item.rowKey === targetRow.dataset.rowKey);
+      if (item) selectDataGridRow(item.row, item.rowIndex, item.rowKey, visibleDataGridItems(state.currentTable), "single", { showInspector: false });
+    } else selectResultRow(Number(targetRow.dataset.rowIndex), "single");
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+function handleCellNavigation(event, cell, tr, row, fields, source, edit = null) {
+  if (isTextEditingTarget(event.target) || event.target !== cell) return;
+  const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  if (directions[event.key] && !(event.metaKey || event.ctrlKey || event.altKey)) {
+    event.preventDefault();
+    focusAdjacentCell(cell, ...directions[event.key]);
+  } else if (event.key === "Enter" || event.key === " ") {
+    event.preventDefault();
+    toggleExpandedRow(tr, row, fields, source);
+  } else if (event.key === "F2" && edit) {
+    event.preventDefault(); edit();
+  } else if (event.key === "Escape") {
+    event.preventDefault(); toggleExpandedRow(tr, row, fields, source, false);
+  } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c"
+    && (event.altKey || (!event.shiftKey && selectionForSource(source).rows.length <= 1))) {
+    event.preventDefault(); event.stopPropagation(); void copyValue(row[cell.dataset.column]);
+  }
+}
+
+function discardPendingEdits(ask = true) {
+  if (state.mutationBusy) return false;
+  const count = state.pendingEdits.length + state.pendingObjectDeletes.length;
+  if (count && ask && !confirm(`Discard ${count} pending changes? This restores the loaded values.`)) return false;
+  if (state.currentTable) {
+    state.currentTable.rows = state.currentTable.rows.filter((row) => !row.__pendingInsert);
+    for (const row of state.currentTable.rows) {
+      const original = originalRows.get(row);
+      if (original) { Object.keys(row).forEach((key) => delete row[key]); Object.assign(row, structuredClone(original)); }
+      delete row.__pendingDelete;
+    }
+  }
+  state.pendingEdits = [];
+  state.pendingObjectDeletes = [];
+  if (activeTableTab()) activeTableTab().pendingEdits = [];
+  saveActiveConnectionTabState();
+  renderDataGrid(state.currentTable, true);
+  renderSchema();
+  updateApplySelectedState();
+  return true;
+}
+
+function canReplaceTableRows(tab = activeTableTab()) {
+  if (state.mutationBusy) { showToast("Wait for the current save to finish.", "error"); return false; }
+  const pending = tab?.id === state.activeTableTabId ? state.pendingEdits : tab?.pendingEdits;
+  if (pending?.length) {
+    showToast("Save or discard pending changes before reloading, sorting, filtering or changing pages.", "error");
+    return false;
+  }
+  return true;
+}
+
+function canLeaveStructure() {
+  if ($(".cell-text-editor[aria-invalid=true]")) { showToast("Fix invalid JSON or press Escape to cancel the cell edit.", "error"); return false; }
+  if (state.mutationBusy) { showToast("Wait for the current save to finish.", "error"); return false; }
+  if (hasStructureChanges()) { showToast("Save or discard structure changes before switching tables or connections.", "error"); return false; }
+  return true;
+}
+
+function draftScope(connection = activeConnection()) {
+  return connection ? `${connection.id}:${connection.database}` : "disconnected";
+}
+function persistSqlDrafts() {
+  saveActiveSqlTab();
+  const drafts = load(storageKeys.drafts, {});
+  drafts[draftScope()] = { tabs: state.sqlTabs.map(({ id, title, sql }) => ({ id, title, sql })), activeId: state.activeSqlTabId };
+  save(storageKeys.drafts, drafts);
+}
+function restoreSqlDrafts(owner = null) {
+  const connection = owner ? connectionForTab(owner) : activeConnection();
+  const saved = load(storageKeys.drafts, {})[draftScope(connection)];
+  if (!Array.isArray(saved?.tabs) || !saved.tabs.length) return;
+  const tabs = saved.tabs.filter((tab) => typeof tab.sql === "string").map((tab) => ({ ...defaultSqlTab(tab.sql, tab.title || "SQL"), id: tab.id || uid() }));
+  if (!tabs.length) return;
+  if (owner) { owner.sqlTabs = tabs; owner.activeSqlTabId = tabs.find((tab) => tab.id === saved.activeId)?.id || tabs[0].id; return; }
+  state.sqlTabs = tabs;
+  state.activeSqlTabId = tabs.find((tab) => tab.id === saved.activeId)?.id || tabs[0].id;
+  $("#sqlEditor").value = activeSqlTab().sql;
+  syncSqlTabSequence();
+  renderSqlTabs();
+}
+function reopenSqlTab() {
+  const index = state.closedSqlTabs.findLastIndex((item) => item.scope === draftScope());
+  if (index < 0) { showToast("No closed SQL tab in this database."); return; }
+  const [{ tab }] = state.closedSqlTabs.splice(index, 1);
+  createSqlTab(tab.sql, tab.title);
+  persistSqlDrafts();
+}
+function updateQueryControls() {
+  const running = Boolean(activeSqlTab()?.running);
+  const connected = Boolean(activeConnection());
+  $("#runCurrentButton").disabled = !connected || running || state.mutationBusy;
+  $("#runAllButton").disabled = !connected || running || state.mutationBusy;
+  $("#cancelQueryButton").hidden = !running;
+  $("#cancelQueryButton").disabled = Boolean(activeSqlTab()?.cancelling);
+  $("#editorStatus").textContent = running ? "Running SQL…" : "Ready · Draft saved locally";
+  for (const id of ["openDatabaseButton", "refreshSchemaButton", "schemaCreateMenuButton", "exportDbButton", "importButton"]) $("#" + id).disabled = !connected || state.mutationBusy;
+}
+async function cancelCurrentQuery() {
+  const tab = activeSqlTab();
+  if (!tab?.running || tab.cancelling) return;
+  tab.cancelling = true;
+  updateQueryControls();
+  try {
+    await api("/api/cancel-query", { config: connectionConfig(), queryId: tab.queryId });
+    showToast("Cancellation requested. Waiting for PostgreSQL to finish.");
+  } catch (error) { showToast(error.message, "error"); }
+  finally { tab.cancelling = false; updateQueryControls(); }
+}
+function focusContextSearch() {
+  if (workspaceMode() === "data") { $("#gridSearch").focus(); $("#gridSearch").select(); }
+  else if (workspaceMode() === "structure") $("#structureColumnSearch")?.focus();
+  else { $("#resultSearch").focus(); $("#resultSearch").select(); }
+}
+function cycleWorkspaceTab(direction) {
+  const sql = workspaceMode() === "sql";
+  const tabs = sql ? state.sqlTabs : state.tableTabs;
+  if (!tabs.length) return;
+  const current = tabs.findIndex((tab) => tab.id === (sql ? state.activeSqlTabId : state.activeTableTabId));
+  const tab = tabs[(current + direction + tabs.length) % tabs.length];
+  if (sql) activateSqlTab(tab.id); else activateTableTab(tab.id);
+}
+function toggleSidebar() {
+  document.body.classList.toggle("sidebar-collapsed");
+  saveLayout();
+}
+function saveLayout() {
+  save(storageKeys.layout, { sidebar: document.documentElement.style.getPropertyValue("--sidebar-width"), inspector: document.documentElement.style.getPropertyValue("--inspector-width"), editor: document.documentElement.style.getPropertyValue("--workspace-top-height"), collapsed: document.body.classList.contains("sidebar-collapsed") });
+}
+function commandList() {
+  return [
+    { label: "New SQL tab", keys: "⌘T", run: createFocusedTab },
+    { label: "Reopen closed SQL tab", keys: "⇧⌘T", run: reopenSqlTab },
+    { label: "Close current tab", keys: "⌘W", run: closeFocusedTabOrWindow },
+    { label: "Next tab", keys: "⌃Tab", run: () => cycleWorkspaceTab(1) },
+    { label: "Previous tab", keys: "⇧⌃Tab", run: () => cycleWorkspaceTab(-1) },
+    { label: "SQL workspace", keys: "⌘1", run: showSqlMode },
+    { label: "Data workspace", keys: "⌘2", run: showDataMode },
+    { label: "Structure workspace", keys: "⌘3", run: showStructureMode },
+    { label: "Run current statement or selection", keys: "⌘Enter", run: () => runSqlPreservingEditorSelection(selectedSqlStatement()), disabled: !activeConnection() || activeSqlTab()?.running },
+    { label: "Run all SQL", keys: "⇧⌘Enter", run: () => runSqlPreservingEditorSelection($("#sqlEditor").value), disabled: !activeConnection() || activeSqlTab()?.running },
+    { label: "Cancel running query", keys: "⌘.", run: cancelCurrentQuery, disabled: !activeSqlTab()?.running },
+    { label: "Format SQL", keys: "⌥⌘L", run: formatSql },
+    { label: "Focus SQL editor", keys: "⌘L", run: () => { showSqlMode(); $("#sqlEditor").focus(); } },
+    { label: "Search rows or structure", keys: "⌘F", run: focusContextSearch },
+    { label: "Find a table", keys: "⌘P", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").focus(); } },
+    { label: "Database filters", keys: "⇧⌘F", run: () => { showDataMode(); toggleFilterBar(true, { ensureRow: true }); }, disabled: !state.currentTable },
+    { label: "Refresh current table or structure", keys: "⌘R", run: refreshCurrentDataTable, disabled: !state.currentTable },
+    { label: "Save pending changes / favorite SQL", keys: "⌘S", run: saveCurrentContext },
+    { label: "Discard pending row changes", keys: "", run: () => discardPendingEdits(), disabled: !state.pendingEdits.length && !state.pendingObjectDeletes.length },
+    { label: "Insert row using database defaults", keys: "⇧⌘N", run: addEmptyRow, disabled: !state.currentTable?.primaryKey?.length },
+    { label: "Collapse all expanded rows", keys: "⇧⌘L", run: collapseAllRows },
+    { label: "Toggle sidebar", keys: "⌘B", run: toggleSidebar },
+    { label: "New connection", keys: "⌥⌘N", run: () => openConnectionDialog() },
+    { label: "Settings", keys: "⌘,", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("settings"); } },
+    { label: "Keyboard shortcuts", keys: "⌘/", run: () => $("#shortcutsDialog").showModal() }
+  ];
+}
+function collapseAllRows() {
+  $$(".row-detail").forEach((row) => row.remove());
+  $$(".expanded-row").forEach((row) => { row.classList.remove("expanded-row"); row.setAttribute("aria-expanded", "false"); });
+}
+function saveCurrentContext() {
+  document.activeElement?.blur();
+  if (workspaceMode() === "structure") return saveStructureChanges();
+  if (workspaceMode() === "data") return commitEdits();
+  persistSqlDrafts();
+  const sql = $("#sqlEditor").value;
+  if (sql.trim()) { addFavorite(sql, activeSqlTab()?.title); renderFavorites(); updateFavoriteSqlButton(); showToast("SQL saved to Favorites."); }
+}
+function renderCommands() {
+  const list = $("#commandList");
+  list.replaceChildren();
+  const query = $("#commandSearch").value.toLowerCase().trim();
+  commandList().filter((command) => command.label.toLowerCase().includes(query)).forEach((command) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "command-item";
+    button.disabled = Boolean(command.disabled);
+    const label = document.createElement("span"); label.textContent = command.label;
+    const key = document.createElement("kbd"); key.textContent = shortcutLabel(command.keys);
+    button.append(label, key);
+    button.addEventListener("click", () => { $("#commandDialog").close(); command.run(); });
+    list.append(button);
+  });
+  if (!list.children.length) list.innerHTML = '<p class="empty-state">No matching commands. Try “table”, “SQL” or “save”.</p>';
+}
+function shortcutLabel(keys) {
+  return /Mac/i.test(navigator.platform) ? keys : keys.replaceAll("⌘", "Ctrl+").replaceAll("⇧", "Shift+").replaceAll("⌥", "Alt+").replaceAll("⌃", "Ctrl+");
+}
+function openCommands() {
+  if ($("dialog[open]")) return;
+  $("#commandSearch").value = "";
+  renderCommands();
+  $("#commandDialog").showModal();
+  $("#commandSearch").focus();
+}
+function handleWorkspaceKeydown(event) {
+  if (event.isComposing || event.defaultPrevented) return;
+  if ($("dialog[open]")) return;
+  const mod = event.metaKey || event.ctrlKey;
+  const key = event.key.toLowerCase();
+  if (event.key === "Escape") {
+    closeSqlGenerationMenu(); closeFavoriteMenu(); closeSqlTabMenu(); closeSchemaCreateMenu(); closeGridContextMenu(); closeConnectionMenu(); closeFilterJoinMenu();
+    return;
+  }
+  if (event.ctrlKey && event.key === "Tab") { event.preventDefault(); cycleWorkspaceTab(event.shiftKey ? -1 : 1); return; }
+  if (mod) {
+    let action = null;
+    if (key === "k") action = openCommands;
+    else if (key === "t") action = event.shiftKey ? reopenSqlTab : createFocusedTab;
+    else if (key === "w") action = closeFocusedTabOrWindow;
+    else if (key === "/") action = () => $("#shortcutsDialog").showModal();
+    else if (key === ",") action = () => { document.body.classList.remove("sidebar-collapsed"); setView("settings"); };
+    else if (key === "1") action = showSqlMode;
+    else if (key === "2") action = showDataMode;
+    else if (key === "3") action = showStructureMode;
+    else if (key === "b") action = toggleSidebar;
+    else if (key === "p") action = () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").focus(); };
+    else if (key === "l") action = event.shiftKey ? collapseAllRows : event.altKey ? formatSql : () => { showSqlMode(); $("#sqlEditor").focus(); };
+    else if (key === "f") action = event.shiftKey ? () => { if (state.currentTable) { showDataMode(); toggleFilterBar(true, { ensureRow: true }); } } : focusContextSearch;
+    else if (key === "s") action = saveCurrentContext;
+    else if (key === "r") action = refreshCurrentDataTable;
+    else if (key === ".") action = cancelCurrentQuery;
+    else if (key === "n" && event.altKey) action = () => openConnectionDialog();
+    else if (key === "n" && event.shiftKey) action = () => { if (workspaceMode() === "data") addEmptyRow(); };
+    else if (event.key === "Enter") action = () => workspaceMode() === "data" && !$("#filterBar").hidden ? applyFilters(event.shiftKey ? "or" : "and") : workspaceMode() === "sql" ? runSqlPreservingEditorSelection(event.shiftKey ? $("#sqlEditor").value : selectedSqlStatement()) : null;
+    if (action) { event.preventDefault(); action(); return; }
+    if (key === "a" && !isTextEditingTarget(event.target) && selectAllRowsForCurrentContext(event)) { event.preventDefault(); return; }
+  }
+  if (handleGridKeyboardShortcut(event)) return;
+  if (["Delete", "Backspace"].includes(event.key) && !isTextEditingTarget(event.target)) {
+    if (workspaceMode() === "data" && activeDataSelection().length) { event.preventDefault(); markSelectedRowsForDelete(); }
+  }
+}
+function initWorkspaceUx() {
+  const layout = load(storageKeys.layout, {});
+  for (const [key, property] of [["sidebar", "--sidebar-width"], ["inspector", "--inspector-width"], ["editor", "--workspace-top-height"]]) {
+    if (/^\d+(\.\d+)?px$/.test(layout[key] || "")) document.documentElement.style.setProperty(property, layout[key]);
+  }
+  document.body.classList.toggle("sidebar-collapsed", Boolean(layout.collapsed));
+  restoreSqlDrafts();
+  $("#commandButton").addEventListener("click", openCommands);
+  $("#shortcutsButton").addEventListener("click", () => $("#shortcutsDialog").showModal());
+  $("#commandSearch").addEventListener("input", renderCommands);
+  $("#commandDialog").addEventListener("keydown", (event) => {
+    const buttons = $$("#commandList button:not(:disabled)");
+    const index = buttons.indexOf(document.activeElement);
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault(); buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
+    } else if (event.key === "Enter" && event.target === $("#commandSearch")) { event.preventDefault(); buttons[0]?.click(); }
+  });
+  $("#shortcutsList").replaceChildren(...commandList().filter((command) => command.keys).map((command) => {
+    const row = document.createElement("div"); row.className = "shortcut-row";
+    const label = document.createElement("span"); label.textContent = command.label;
+    const keys = document.createElement("kbd"); keys.textContent = shortcutLabel(command.keys);
+    row.append(label, keys); return row;
+  }));
+  $("#cancelQueryButton").addEventListener("click", cancelCurrentQuery);
+  $("#discardEditsButton").addEventListener("click", () => discardPendingEdits());
+  $("#addRowButton").addEventListener("click", addEmptyRow);
+  $("#deleteRowsButton").addEventListener("click", () => markSelectedRowsForDelete());
+  $("#inspectRowButton").addEventListener("click", () => { const item = activeDataSelection()[0]; if (item) { state.inspectorOpen = true; renderRowInspector(item.row, item.rowIndex); } });
+  $("#toggleFiltersButton").addEventListener("click", () => toggleFilterBar(undefined, { ensureRow: true }));
+  $("#collapseRowsButton").addEventListener("click", collapseAllRows);
+  $("#discardStructureButton").addEventListener("click", () => { if (hasStructureChanges() && confirm("Discard pending structure changes?")) renderStructure(state.currentTableInfo); });
+  $("#resultSearch").addEventListener("input", () => { activeSqlTab().resultSearch = $("#resultSearch").value; state.selectedResultRows = new Set(); renderResults(); });
+  $("#sqlEditor").setAttribute("aria-label", "SQL editor");
+  $("#sqlEditor").addEventListener("input", persistSqlDrafts);
+  document.addEventListener("mouseup", saveLayout);
+  window.addEventListener("beforeunload", (event) => {
+    persistSqlDrafts(); saveActiveConnectionTabState();
+    const pending = state.connectionTabs.some((connection) => connection.pendingObjectDeletes?.length || connection.tableTabs?.some((tab) => tab.pendingEdits?.length) || connection.sqlTabs?.some((tab) => tab.running || tab.generating));
+    if (pending || state.pendingEdits.length || hasStructureChanges() || state.mutationBusy) { event.preventDefault(); event.returnValue = ""; }
+  });
+  updateQueryControls(); updateApplySelectedState();
+  $$("input[type=search]").forEach((input) => input.setAttribute("aria-label", input.placeholder));
+  $$("dialog").forEach((dialog) => { const title = dialog.querySelector("h2"); if (title) { title.id ||= `${dialog.id}-title`; dialog.setAttribute("aria-labelledby", title.id); } });
 }
 
 function boot() {
@@ -7694,6 +7891,7 @@ function boot() {
   renderResults();
   renderSqlGenerationReview();
   updateFavoriteSqlButton();
+  initWorkspaceUx();
 }
 
 boot();

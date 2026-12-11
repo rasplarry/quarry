@@ -1,6 +1,12 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("desktopApi", {
+  onAppShortcut: (callback) => {
+    if (typeof callback !== "function") return () => {};
+    const listener = (_event, shortcut) => callback(shortcut);
+    ipcRenderer.on("app-shortcut", listener);
+    return () => ipcRenderer.removeListener("app-shortcut", listener);
+  },
   chooseSshKey: () => ipcRenderer.invoke("choose-ssh-key"),
   onRefreshDataShortcut: (callback) => {
     if (typeof callback !== "function") return () => {};

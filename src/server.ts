@@ -17,6 +17,8 @@ const publicDir = path.join(rootDir, "public");
 const clientBundlePath = path.join(__dirname, "app.js");
 const preferredPort = Number(process.env.PORT || 5177);
 const pgSessionCache = new Map();
+const queryJobs = new Map();
+const earlyQueryCancellations = new Map();
 const connectionTimeoutMs = 30000;
 const defaultSqlGenerationSystemPrompt = `You are a precise SQL assistant for a local PostgreSQL database client.
 
@@ -315,9 +317,6 @@ function formatErrorMessage(error, config = {}) {
   if (lower.includes("timeout expired") && config?.ssl) {
     return "PostgreSQL SSL connection timed out after 30 seconds. Check that this database accepts SSL from the selected route/SSH host, and compare the SSL mode used by TablePlus.";
   }
-  if (lower.includes("timed out") || lower.includes("timeout")) {
-    return message.includes("after") ? message : `${message} after 30 seconds.`;
-  }
   return message;
 }
 
@@ -475,7 +474,7 @@ async function createPgSession(rawConfig, onTerminated = null) {
     database: config.database,
     user: config.user,
     password: config.password,
-    query_timeout: 120000,
+    query_timeout: 125000,
     connectionTimeoutMillis: 30000,
     application_name: "local-db-studio",
     keepAlive: true,
@@ -514,6 +513,8 @@ async function createPgSession(rawConfig, onTerminated = null) {
       "PostgreSQL connection",
       () => session.close()
     );
+    // RDS Proxy rejects statement_timeout in the startup packet; set it after connecting.
+    await client.query("SET statement_timeout = 120000");
   } catch (error) {
     await session.close().catch(() => {});
     throw error;
@@ -650,15 +651,25 @@ function buildTableDdlFromInfo(info, customTypes = []) {
 
 async function withPg(config, task) {
   const { key, entry, session } = await getCachedPgSession(config);
+  // A shared pg Client serializes statements, not complete transactions. Serialize
+  // each operation so another request cannot run between BEGIN and COMMIT.
+  const previous = entry.tail || Promise.resolve();
+  let release;
+  entry.tail = new Promise((resolve) => { release = resolve; });
   entry.busy += 1;
+  await previous;
   try {
+    if (session.closed) throw new Error("Connection closed. Reconnect and try again.");
     return await task(session.client);
   } catch (error) {
-    pgSessionCache.delete(key);
-    await closePgSession(entry);
+    if (session.closed || /^08/.test(error.code || "") || ["ECONNRESET", "EPIPE", "57P01"].includes(error.code)) {
+      if (pgSessionCache.get(key) === entry) pgSessionCache.delete(key);
+      await closePgSession(entry);
+    }
     throw error;
   } finally {
     entry.busy = Math.max(0, entry.busy - 1);
+    release();
   }
 }
 
@@ -1034,34 +1045,22 @@ async function loadTableData(config, schema, table, limit = 300, offset = 0, fil
   const safeOffset = Math.max(Number(offset) || 0, 0);
   return withPg(config, async (client) => {
     const tableSql = `${quoteIdent(schema)}.${quoteIdent(table)}`;
+    const pkResult = await client.query(`SELECT a.attname AS column_name
+      FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+      WHERE i.indrelid = $1::regclass AND i.indisprimary ORDER BY array_position(i.indkey, a.attnum)`, [tableSql]);
+    const primaryKey = pkResult.rows.map((row) => row.column_name);
+    const sortColumns = sort?.column ? [sort.column, ...primaryKey.filter((column) => column !== sort.column)] : primaryKey;
+    const orderSql = sortColumns.length ? `ORDER BY ${sortColumns.map((column, index) => `${quoteIdent(column)} ${index === 0 && sort?.column && sort.direction === "desc" ? "DESC" : "ASC"}`).join(", ")}` : "";
     const values = [];
     const whereSql = buildFilterWhere(filters, values, filterJoin);
-    const orderSql = buildSortOrder(sort);
+
     const countValues = [...values];
     const countSql = `select count(*)::bigint as count from ${tableSql} ${whereSql}`;
     values.push(safeLimit + 1, safeOffset);
     const sql = `select * from ${tableSql} ${whereSql} ${orderSql} limit $${values.length - 1} offset $${values.length}`;
     const dataResult = await client.query(sql, values);
     const countResult = await client.query(countSql, countValues);
-    let primaryKey = Array.isArray(knownPrimaryKey) ? knownPrimaryKey.filter(Boolean) : [];
-    if (primaryKey.length === 0) {
-      const pkResult = await client.query(
-        `
-        select kcu.column_name
-        from information_schema.table_constraints tc
-        join information_schema.key_column_usage kcu
-          on tc.constraint_name = kcu.constraint_name
-         and tc.table_schema = kcu.table_schema
-         and tc.table_name = kcu.table_name
-        where tc.constraint_type = 'PRIMARY KEY'
-          and tc.table_schema = $1
-          and tc.table_name = $2
-        order by kcu.ordinal_position
-        `,
-        [schema, table]
-      );
-      primaryKey = pkResult.rows.map((row) => row.column_name);
-    }
+
 
     const rows = dataResult.rows.slice(0, safeLimit);
     return {
@@ -1414,8 +1413,9 @@ async function importRows(config, schema, table, rows = []) {
     throw new Error("No rows to import.");
   }
   const cleanRows = rows.filter((row) => row && typeof row === "object" && !Array.isArray(row));
+  if (cleanRows.length !== rows.length) throw new Error("Every import row must be an object.");
   if (cleanRows.length === 0) throw new Error("Import rows must be JSON objects.");
-  const columns = Object.keys(cleanRows[0]).filter(Boolean);
+  const columns = [...new Set(cleanRows.flatMap((row) => Object.keys(row)))].filter(Boolean);
   if (columns.length === 0) throw new Error("No import columns found.");
 
   return withPg(config, async (client) => {
@@ -1424,13 +1424,13 @@ async function importRows(config, schema, table, rows = []) {
       let inserted = 0;
       const tableSql = qualifiedName(schema, table);
       const columnSql = columns.map(quoteIdent).join(", ");
-      const batchSize = 250;
+      const batchSize = Math.min(250, Math.max(1, Math.floor(60000 / columns.length)));
       for (let offset = 0; offset < cleanRows.length; offset += batchSize) {
         const batch = cleanRows.slice(offset, offset + batchSize);
         const values = [];
         const rowSql = batch.map((row) => {
           const placeholders = columns.map((column) => {
-            values.push(row[column] === "" ? null : row[column]);
+            values.push(row[column] ?? null);
             return `$${values.length}`;
           });
           return `(${placeholders.join(", ")})`;
@@ -1450,16 +1450,53 @@ async function importRows(config, schema, table, rows = []) {
   });
 }
 
-async function runQuery(config, sql) {
+async function runQuery(config, sql, queryId = null) {
   if (!sql || !sql.trim()) throw new Error("SQL is empty.");
+  if (queryId && queryJobs.has(queryId)) throw new Error("This query is already running.");
   const startedAt = performance.now();
-  return withPg(config, async (client) => {
-    const result = await client.query(sql);
-    return {
-      elapsedMs: Math.round(performance.now() - startedAt),
-      results: resultSetToPayload(result)
-    };
-  });
+  const key = pgSessionKey(config);
+  const cancellationKey = JSON.stringify([key, queryId]);
+  const cancelledUntil = earlyQueryCancellations.get(cancellationKey) || 0;
+  earlyQueryCancellations.delete(cancellationKey);
+  const job = { key, pid: null, cancelled: cancelledUntil > Date.now(), done: false };
+  if (queryId) queryJobs.set(queryId, job);
+  try {
+    return await withPg(config, async (client) => {
+      if (job.cancelled) throw new Error("Query cancelled before execution.");
+      job.pid = client.processID;
+      try {
+        const result = await client.query(sql);
+        return { elapsedMs: Math.round(performance.now() - startedAt), results: resultSetToPayload(result) };
+      } finally { job.done = true; job.pid = null; if (job.cancelWait) await job.cancelWait.catch(() => {}); }
+    });
+  } finally { if (queryId) queryJobs.delete(queryId); }
+}
+
+async function cancelQuery(config, queryId) {
+  if (typeof queryId !== "string" || !queryId || queryId.length > 200) return { cancelled: false };
+  const key = pgSessionKey(config);
+  const job = queryJobs.get(queryId);
+  if (!job) {
+    // HTTP requests may arrive out of order when Stop is pressed immediately.
+    // Remember cancellation briefly so the later query cannot start running.
+    for (const [id, expires] of earlyQueryCancellations) if (expires <= Date.now()) earlyQueryCancellations.delete(id);
+    if (earlyQueryCancellations.size >= 1000) earlyQueryCancellations.delete(earlyQueryCancellations.keys().next().value);
+    earlyQueryCancellations.set(JSON.stringify([key, queryId]), Date.now() + 120000);
+    return { cancelled: true };
+  }
+  if (job.key !== key) return { cancelled: false };
+  job.cancelled = true;
+  if (!job.pid || job.done) return { cancelled: !job.done };
+  if (job.cancelWait) return job.cancelWait;
+  job.cancelWait = (async () => {
+    const session = await createPgSession(config);
+    try {
+      if (job.done || !job.pid) return { cancelled: false };
+      const result = await session.client.query("select pg_cancel_backend($1) as cancelled", [job.pid]);
+      return { cancelled: Boolean(result.rows[0]?.cancelled) };
+    } finally { await session.close(); }
+  })();
+  return job.cancelWait;
 }
 
 async function exportTableData(config, schema, table) {
@@ -1477,77 +1514,65 @@ async function exportTableData(config, schema, table) {
 }
 
 async function commitTableEdits(config, schema, table, primaryKey, changes = []) {
-  if (!Array.isArray(primaryKey) || primaryKey.length === 0) {
-    throw new Error("A primary key is required for inline edits.");
-  }
-  if (!Array.isArray(changes) || changes.length === 0) {
-    return { updated: 0 };
-  }
-
+  if (!Array.isArray(changes) || !changes.length) return { updated: 0, inserted: 0, deleted: 0 };
   return withPg(config, async (client) => {
+    const tableSql = qualifiedName(schema, table);
+    const pk = await client.query(`SELECT a.attname AS name FROM pg_index i
+      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+      WHERE i.indrelid = $1::regclass AND i.indisprimary ORDER BY array_position(i.indkey, a.attnum)`, [tableSql]);
+    const keys = pk.rows.map((row) => row.name);
+    const columnInfo = await client.query("SELECT attname, format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped", [tableSql]);
+    const columnTypes = new Map(columnInfo.rows.map((column) => [column.attname, column.type]));
+    if (!keys.length) throw new Error("A primary key is required for row changes.");
+    // Coalesce cell changes by original row identity. A PK change and other edits
+    // must be sent in the same UPDATE, never as sequential UPDATE statements.
+    const groups = new Map();
+    const inserts = [];
+    for (const change of changes) {
+      if (change?.action === "insert") { inserts.push(change); continue; }
+      if (!change?.pkValues || keys.some((key) => !Object.hasOwn(change.pkValues, key))) throw new Error("Missing primary key values. Reload the table before editing.");
+      const identity = JSON.stringify(keys.map((key) => change.pkValues[key]));
+      if (!groups.has(identity)) groups.set(identity, { pkValues: change.pkValues, updates: new Map(), originals: new Map(), action: "update" });
+      const group = groups.get(identity);
+      if (["delete", "deleteCascade", "deleteIgnoreFk"].includes(change.action)) group.action = change.action;
+      else {
+        if (!change.column) throw new Error("Missing edit column.");
+        group.updates.set(change.column, change.value);
+        if (Object.hasOwn(change, "originalValue") && !group.originals.has(change.column)) group.originals.set(change.column, change.originalValue);
+      }
+    }
     await client.query("begin");
     try {
-      if (changes.some((change) => change?.action === "deleteIgnoreFk")) {
-        await client.query("set local session_replication_role = replica");
+      if (changes.some((change) => change?.action === "deleteIgnoreFk")) await client.query("set local session_replication_role = replica");
+      let updated = 0, inserted = 0, deleted = 0;
+      for (const group of groups.values()) {
+        const values = [];
+        const placeholder = (value) => { values.push(value); return `$${values.length}`; };
+        let statement;
+        if (group.action.startsWith("delete")) statement = `DELETE FROM ${tableSql}`;
+        else statement = `UPDATE ${tableSql} SET ${[...group.updates].map(([column, value]) => `${quoteIdent(column)} = ${placeholder(value)}`).join(", ")}`;
+        const where = keys.map((key) => `${quoteIdent(key)} IS NOT DISTINCT FROM ${placeholder(group.pkValues[key])}`);
+        if (group.action === "update") {
+          // to_jsonb supports equality for json as well as jsonb and other types.
+          for (const [column, value] of group.originals) {
+            if (!columnTypes.has(column)) throw new Error("This column no longer exists. Reload the table.");
+            where.push(`to_jsonb(${quoteIdent(column)}) IS NOT DISTINCT FROM to_jsonb(${placeholder(value)}::${columnTypes.get(column)})`);
+          }
+        }
+        const result = await client.query(`${statement} WHERE ${where.join(" AND ")}`, values);
+        if (result.rowCount !== 1) throw new Error("This row was changed or removed since loading. No edits were saved. Review your changes, then discard and refresh.");
+        if (group.action.startsWith("delete")) deleted++; else updated++;
       }
-      let updated = 0;
-      let inserted = 0;
-      let deleted = 0;
-      for (const change of changes) {
-        if (!change) continue;
-
-        if (change.action === "insert") {
-          const valuesObject = change.values || {};
-          const columns = Object.keys(valuesObject).filter((column) => !column.startsWith("__"));
-          if (columns.length === 0) continue;
-          const values = columns.map((column) => valuesObject[column] === "" ? null : valuesObject[column]);
-          const columnSql = columns.map(quoteIdent).join(", ");
-          const valueSql = values.map((_, index) => `$${index + 1}`).join(", ");
-          const result = await client.query(
-            `insert into ${quoteIdent(schema)}.${quoteIdent(table)} (${columnSql}) values (${valueSql})`,
-            values
-          );
-          inserted += result.rowCount || 0;
-          continue;
-        }
-
-        if (change.action === "delete" || change.action === "deleteCascade" || change.action === "deleteIgnoreFk") {
-          if (!change.pkValues) continue;
-          const values = [];
-          const whereSql = primaryKey.map((pkColumn, index) => {
-            values.push(change.pkValues[pkColumn]);
-            return `${quoteIdent(pkColumn)} is not distinct from $${index + 1}`;
-          }).join(" and ");
-          const result = await client.query(
-            `delete from ${quoteIdent(schema)}.${quoteIdent(table)} where ${whereSql}`,
-            values
-          );
-          deleted += result.rowCount || 0;
-          continue;
-        }
-
-        if (!change.column || !change.pkValues) continue;
-
-        const values = [change.value];
-        const whereSql = primaryKey.map((pkColumn, index) => {
-          values.push(change.pkValues[pkColumn]);
-          return `${quoteIdent(pkColumn)} is not distinct from $${index + 2}`;
-        }).join(" and ");
-
-        const sql = `
-          update ${quoteIdent(schema)}.${quoteIdent(table)}
-          set ${quoteIdent(change.column)} = $1
-          where ${whereSql}
-        `;
+      for (const change of inserts) {
+        const columns = Object.keys(change.values || {}).filter((column) => !column.startsWith("__"));
+        const values = columns.map((column) => change.values[column]);
+        const sql = columns.length ? `INSERT INTO ${tableSql} (${columns.map(quoteIdent).join(", ")}) VALUES (${values.map((_, index) => `$${index + 1}`).join(", ")})` : `INSERT INTO ${tableSql} DEFAULT VALUES`;
         const result = await client.query(sql, values);
-        updated += result.rowCount || 0;
+        inserted += result.rowCount || 0;
       }
       await client.query("commit");
       return { updated, inserted, deleted };
-    } catch (error) {
-      await client.query("rollback").catch(() => {});
-      throw error;
-    }
+    } catch (error) { await client.query("rollback").catch(() => {}); throw error; }
   });
 }
 
@@ -1823,7 +1848,11 @@ async function routeApi(req, res, pathname) {
       return;
     }
     if (pathname === "/api/query") {
-      sendJson(res, 200, { ok: true, data: await runQuery(body.config, body.sql) });
+      sendJson(res, 200, { ok: true, data: await runQuery(body.config, body.sql, body.queryId) });
+      return;
+    }
+    if (pathname === "/api/cancel-query") {
+      sendJson(res, 200, { ok: true, data: await cancelQuery(body.config, body.queryId) });
       return;
     }
     if (pathname === "/api/import-rows") {

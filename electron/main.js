@@ -9,7 +9,7 @@ const __dirname = path.dirname(__filename);
 const appPort = Number(process.env.LOCAL_DB_STUDIO_DESKTOP_PORT || 59517);
 
 app.setName("Quarry");
-app.setPath("userData", path.join(app.getPath("appData"), "Local DB Studio"));
+app.setPath("userData", process.env.QUARRY_USER_DATA_DIR || path.join(app.getPath("appData"), "Local DB Studio"));
 
 let serverHandle = null;
 let mainWindow = null;
@@ -108,18 +108,20 @@ async function createWindow() {
   });
 
   mainWindow.webContents.on("before-input-event", (event, input) => {
-    if ((input.meta || input.control) && input.key?.toLowerCase() === "r") {
+    const key = input.key?.toLowerCase();
+    if (input.type === "keyDown" && (input.meta || input.control) && ["r", "w", "t"].includes(key)) {
       event.preventDefault();
-      mainWindow.webContents.send("refresh-data-shortcut");
+      mainWindow.webContents.send("app-shortcut", { key, shiftKey: input.shift, altKey: input.alt });
     }
-    if ((input.meta || input.control) && input.key?.toLowerCase() === "w") {
-      event.preventDefault();
-      mainWindow.webContents.send("close-tab-shortcut");
-    }
-    if ((input.meta || input.control) && input.key?.toLowerCase() === "t") {
-      event.preventDefault();
-      mainWindow.webContents.send("new-tab-shortcut");
-    }
+  });
+
+  mainWindow.webContents.on("will-prevent-unload", (event) => {
+    const choice = dialog.showMessageBoxSync(mainWindow, {
+      type: "warning", buttons: ["Keep working", "Close window"], defaultId: 0, cancelId: 0,
+      title: "Pending work", message: "There are unsaved changes or running queries.",
+      detail: "SQL drafts are saved locally. Unsaved row and structure changes will be lost. Running database operations may still finish."
+    });
+    if (choice === 1) event.preventDefault();
   });
 
   mainWindow.on("closed", () => {

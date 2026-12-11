@@ -10,6 +10,7 @@
     "dev": "bun run build:ts && node build/server.js",
     "start": "bun run build:ts && node build/server.js",
     "desktop": "bun run build:ts && electron .",
+    "test": "bun test tests",
     "typecheck": "tsc --noEmit",
     "build:web": "bun build public/app.ts --target=browser --format=esm --outfile=build/app.js",
     "build:server": "bun build src/server.ts --target=node --format=esm --outfile=build/server.js --external pg --external ssh2",
