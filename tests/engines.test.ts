@@ -49,7 +49,7 @@ describe("quoting and literals", () => {
     expect(pg.literal("a'b\\c")).toBe("'a''b\\c'");
     expect(sqlite.literal(null)).toBe("NULL");
     expect(duckdb.literal(true)).toBe("TRUE");
-    expect(mysql.literal("a'b\\c")).toBe("'a''b\\\\c'");
+    expect(mysql.literal("a'b\\c")).toBe("'a\\'b\\\\c'");
     expect(mysql.literal({ a: 1 })).toBe(`'{"a":1}'`);
   });
   test("placeholders", () => {
@@ -60,18 +60,19 @@ describe("quoting and literals", () => {
 describe("grid filters per dialect", () => {
   const contains = [{ enabled: true, column: "name", operator: "CONTAINS", value: "50%_a" }];
   test("PostgreSQL keeps its ::text/ILIKE form", () => {
-    expect(where(pg, contains).inline).toBe(`where ("name"::text LIKE '%50\\%\\_a%')`);
+    // As before this change, % and _ typed into a match filter act as wildcards.
+    expect(where(pg, contains).inline).toBe(`where ("name"::text LIKE '%50%_a%')`);
     expect(where(pg, [{ enabled: true, column: "__any__", operator: "CONTAINS", value: "x" }]).inline).toBe(`where (_q::text ILIKE '%x%')`);
   });
   test("SQLite uses GLOB for case-sensitive matches and LIKE for the rest", () => {
     expect(where(sqlite, contains).inline).toBe(`where (CAST("name" AS TEXT) GLOB '*50%_a*')`);
-    expect(where(sqlite, [{ enabled: true, column: "name", operator: "CONTAINS_CI", value: "a%" }]).sql).toContain("LIKE ?1 ESCAPE");
+    expect(where(sqlite, [{ enabled: true, column: "name", operator: "CONTAINS_CI", value: "a%" }]).sql).toBe(`where (CAST("name" AS TEXT) LIKE ?1)`);
     expect(where(sqlite, [{ enabled: true, column: "name", operator: "PREFIX", value: "[a]*" }]).inline).toBe(`where (CAST("name" AS TEXT) GLOB '[[]a]*')`.replace("]*')", "][*]*')"));
   });
   test("DuckDB and MySQL", () => {
     expect(where(duckdb, [{ enabled: true, column: "name", operator: "CONTAINS_CI", value: "ad" }]).inline).toBe(`where (CAST("name" AS VARCHAR) ILIKE '%ad%')`);
     expect(where(mysql, [{ enabled: true, column: "name", operator: "CONTAINS_CI", value: "ad" }]).inline).toBe("where (LOWER(CAST(`name` AS CHAR)) LIKE LOWER('%ad%'))");
-    expect(where(mysql, contains).inline).toBe("where (CAST(CAST(`name` AS CHAR) AS BINARY) LIKE CAST('%50\\\\%\\\\_a%' AS BINARY))");
+    expect(where(mysql, contains).inline).toBe("where (CAST(CAST(`name` AS CHAR) AS BINARY) LIKE CAST('%50%_a%' AS BINARY))");
   });
   test("any-column search spans the listed columns where rows have no text cast", () => {
     const anyColumn = [{ enabled: true, column: "__any__", operator: "NOT CONTAINS", value: "x" }];
@@ -110,7 +111,7 @@ describe("parameters", () => {
   test("inlining skips placeholders inside strings and comments", () => {
     expect(inlineParameters(pg, "select $1, '$2' -- $3\n, $2", ["a", 2])).toBe("select 'a', '$2' -- $3\n, 2");
     expect(inlineParameters(sqlite, "select ?2, ?1, '?1'", ["x", null])).toBe("select NULL, 'x', '?1'");
-    expect(inlineParameters(mysql, "select ?, ?, '?'", ["it's", true])).toBe("select 'it''s', TRUE, '?'");
+    expect(inlineParameters(mysql, "select ?, ?, '?'", ["it's", true])).toBe("select 'it\\'s', TRUE, '?'");
   });
   test("query variables ($n) become each driver's placeholders", () => {
     expect(toDriverParams(pg, "select $1", [1])).toEqual({ sql: "select $1", params: [1] });

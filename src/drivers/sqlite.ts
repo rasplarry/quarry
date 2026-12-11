@@ -17,6 +17,7 @@ const changingCommands = new Set(["INSERT", "UPDATE", "DELETE", "REPLACE"]);
 export function checkConstraintsFromSql(sql, table = "table") {
   const tokens = tokenizeSql(String(sql || ""));
   const checks = [];
+  let unnamed = 0;
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index];
     if (token.type !== "word" || token.text.toUpperCase() !== "CHECK" || token.depth !== 1) continue;
@@ -25,7 +26,7 @@ export function checkConstraintsFromSql(sql, table = "table") {
     const close = tokens.slice(index + 2).find((item) => item.text === ")" && item.type === "punct" && item.depth === open.depth);
     if (!close) continue;
     const named = tokens[index - 2]?.type === "word" && tokens[index - 2].text.toUpperCase() === "CONSTRAINT" ? tokens[index - 1] : null;
-    const name = named ? named.text.replace(/^["`[]|["`\]]$/g, "") : `${table}_check${checks.length ? checks.length + 1 : ""}`;
+    const name = named ? named.text.replace(/^["`[]|["`\]]$/g, "") : `${table}_check${unnamed++ ? unnamed : ""}`;
     checks.push({ name, definition: `CHECK (${sql.slice(open.end, close.start).trim()})` });
   }
   return checks;
