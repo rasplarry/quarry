@@ -2,6 +2,8 @@
 
 import http from "node:http";
 import net from "node:net";
+import tls from "node:tls";
+import dns from "node:dns/promises";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import os from "node:os";
@@ -9,6 +11,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client as PgClient } from "pg";
 import { Client as SshClient } from "ssh2";
+import { tokenizeSql } from "../public/sql-statements";
+import { routeAdmin } from "./pg-admin";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -295,6 +299,13 @@ function arrayValues(value) {
     .filter(Boolean);
 }
 
+const sslModes = ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"];
+
+function normalizeSslMode(input = {}) {
+  if (sslModes.includes(input.sslMode)) return input.sslMode;
+  return input.ssl ? "require" : "disable";
+}
+
 function normalizeDbConfig(input = {}) {
   return {
     host: input.host || "localhost",
@@ -302,9 +313,58 @@ function normalizeDbConfig(input = {}) {
     database: input.database || "postgres",
     user: input.user || input.username || "postgres",
     password: input.password || "",
-    ssl: Boolean(input.ssl),
+    sslMode: normalizeSslMode(input),
+    sslCaPath: input.sslCaPath || "",
+    sslCertPath: input.sslCertPath || "",
+    sslKeyPath: input.sslKeyPath || "",
+    initSql: typeof input.initSql === "string" ? input.initSql : "",
     ssh: input.ssh || {}
   };
+}
+
+/** Which step of connecting failed, so the UI can point at DNS, the tunnel, TLS, credentials or the database. */
+function connectionStage(error) {
+  if (error?.stage) return error.stage;
+  const code = String(error?.code || "");
+  const message = String(error?.message || "").toLowerCase();
+  if (["ENOTFOUND", "EAI_AGAIN", "EAI_NONAME"].includes(code) || message.includes("getaddrinfo")) return "dns";
+  if (code.startsWith("ERR_TLS") || /^(UNABLE_TO|DEPTH_ZERO|SELF_SIGNED|CERT_|ERR_SSL)/.test(code)
+    || /ssl|certificate|tls|altnames/.test(message)) {
+    if (message.includes("no pg_hba.conf entry") && !message.includes("no encryption")) return "auth";
+    return "tls";
+  }
+  if (["28P01", "28000"].includes(code) || /password authentication|sasl|authentication failed|pg_hba|client password/.test(message)) {
+    return message.includes("no encryption") ? "tls" : "auth";
+  }
+  if (["3D000", "42501", "55000", "57P03", "53300"].includes(code)) return "database";
+  if (["ECONNREFUSED", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "ECONNRESET", "QUARRY_TIMEOUT"].includes(code)
+    || /timeout|terminated|connect/.test(message)) return "tcp";
+  return "";
+}
+
+async function readTlsFile(filePath, label) {
+  try {
+    return await readFile(expandLocalPath(filePath), "utf8");
+  } catch (error) {
+    const wrapped = new Error(`${label} could not be read: ${error.message}`);
+    wrapped.stage = "tls";
+    throw wrapped;
+  }
+}
+
+/** node-postgres TLS options for an encrypted attempt. Verification always uses the configured host, also through SSH tunnels. */
+async function tlsOptionsFor(config) {
+  const verify = config.sslMode === "verify-ca" || config.sslMode === "verify-full";
+  const options = { rejectUnauthorized: verify };
+  if (config.sslCaPath) options.ca = await readTlsFile(config.sslCaPath, "CA certificate");
+  if (config.sslCertPath) options.cert = await readTlsFile(config.sslCertPath, "Client certificate");
+  if (config.sslKeyPath) options.key = await readTlsFile(config.sslKeyPath, "Client key");
+  if (config.sslMode === "verify-ca") options.checkServerIdentity = () => undefined;
+  if (config.sslMode === "verify-full") {
+    if (!net.isIP(config.host)) options.servername = config.host;
+    options.checkServerIdentity = (_host, cert) => tls.checkServerIdentity(config.host, cert);
+  }
+  return options;
 }
 
 function formatErrorMessage(error, config = {}) {
@@ -314,8 +374,14 @@ function formatErrorMessage(error, config = {}) {
   if (lower.includes("no pg_hba.conf entry") && lower.includes("no encryption")) {
     return `${message} Tip: this PostgreSQL rule is rejecting unencrypted traffic. Enable SSL for this connection and retry.`;
   }
-  if (lower.includes("timeout expired") && config?.ssl) {
-    return "PostgreSQL SSL connection timed out after 30 seconds. Check that this database accepts SSL from the selected route/SSH host, and compare the SSL mode used by TablePlus.";
+  if (lower.includes("timeout expired") && !["disable", undefined].includes(config?.sslMode ?? (config?.ssl ? "require" : undefined))) {
+    return "PostgreSQL TLS connection timed out after 30 seconds. Check that this database accepts TLS from the selected route/SSH host, and try another SSL mode.";
+  }
+  if (lower.includes("the server does not support ssl")) {
+    return `${message} Choose SSL mode "prefer" or "disable" for this server.`;
+  }
+  if (lower.includes("self-signed certificate") || lower.includes("unable to verify")) {
+    return `${message} Add the server's CA certificate, or use SSL mode "require" to encrypt without verification.`;
   }
   return message;
 }
@@ -359,7 +425,13 @@ function expandLocalPath(value = "") {
 async function connectSsh(sshConfig = {}) {
   let privateKey = sshConfig.privateKey;
   if (sshConfig.privateKeyPath) {
-    privateKey = await readFile(expandLocalPath(sshConfig.privateKeyPath), "utf8");
+    try {
+      privateKey = await readFile(expandLocalPath(sshConfig.privateKeyPath), "utf8");
+    } catch (error) {
+      const wrapped = new Error(`SSH private key could not be read: ${error.message}`);
+      wrapped.stage = "ssh";
+      throw wrapped;
+    }
   }
 
   return new Promise((resolve, reject) => {
@@ -379,7 +451,9 @@ async function connectSsh(sshConfig = {}) {
 
     const timer = setTimeout(() => {
       ssh.end();
-      reject(timeoutError("SSH connection", connectionTimeoutMs));
+      const error = timeoutError("SSH connection", connectionTimeoutMs);
+      error.stage = "ssh";
+      reject(error);
     }, connectionTimeoutMs);
     ssh.once("ready", () => {
       clearTimeout(timer);
@@ -387,6 +461,8 @@ async function connectSsh(sshConfig = {}) {
     });
     ssh.once("error", (error) => {
       clearTimeout(timer);
+      error.stage = ["ENOTFOUND", "EAI_AGAIN"].includes(error.code) ? "dns" : "ssh";
+      if (error.level === "client-authentication") error.message = `SSH authentication failed for ${sshConfig.username || "the SSH user"}: ${error.message}`;
       reject(error);
     });
     ssh.connect(config);
@@ -415,6 +491,7 @@ function openForwardedStream(ssh, host, portNumber) {
 }
 
 function createSshTunnel(ssh, host, portNumber) {
+  const tunnelState = { lastError: null };
   const sockets = new Set();
   const channels = new Set();
   const server = net.createServer((socket) => {
@@ -428,6 +505,7 @@ function createSshTunnel(ssh, host, portNumber) {
       portNumber,
       (error, channel) => {
         if (error) {
+          tunnelState.lastError = error;
           socket.destroy(error);
           return;
         }
@@ -450,6 +528,7 @@ function createSshTunnel(ssh, host, portNumber) {
       resolve({
         host: "127.0.0.1",
         port: address.port,
+        state: tunnelState,
         close: async () => {
           for (const socket of sockets) socket.destroy();
           for (const channel of channels) channel.destroy();
@@ -460,41 +539,99 @@ function createSshTunnel(ssh, host, portNumber) {
   });
 }
 
-async function createPgSession(rawConfig, onTerminated = null) {
-  const config = normalizeDbConfig(rawConfig);
-  let ssh = null;
-  let tunnel = null;
-
-  if (config.ssh?.enabled) {
-    ssh = await connectSsh(config.ssh);
-    tunnel = await createSshTunnel(ssh, config.host, config.port);
-  }
-
-  const clientConfig = {
+async function connectPgClient(config, tunnel, sslOptions) {
+  const client = new PgClient({
     database: config.database,
     user: config.user,
     password: config.password,
+    host: tunnel?.host || config.host,
+    port: tunnel?.port || config.port,
     query_timeout: 125000,
     connectionTimeoutMillis: 30000,
-    application_name: "local-db-studio",
+    application_name: config.applicationName || "Quarry",
     keepAlive: true,
     keepAliveInitialDelayMillis: 10000,
-    ssl: config.ssl ? { rejectUnauthorized: false } : false
+    ssl: sslOptions || false
+  });
+  // Lets the UI tell an open or failed transaction from an idle session.
+  client.connection.on("readyForQuery", (message) => { client.quarryTxStatus = message?.status || "I"; });
+  try {
+    await withTimeout(client.connect(), connectionTimeoutMs, "PostgreSQL connection", () => client.end().catch(() => {}));
+    return client;
+  } catch (error) {
+    await client.end().catch(() => {});
+    if (tunnel?.state?.lastError && !error.stage) {
+      error.stage = "tcp";
+      error.message = `The SSH host could not reach ${config.host}:${config.port}: ${tunnel.state.lastError.message}`;
+    }
+    throw error;
+  }
+}
+
+/** Connects with libpq-like sslmode semantics, including the prefer/allow fallbacks. */
+async function connectWithSslMode(config, tunnel) {
+  const mode = config.sslMode;
+  if (mode === "disable") return connectPgClient(config, tunnel, false);
+  const encrypted = await tlsOptionsFor(config);
+  if (mode === "prefer") {
+    try { return await connectPgClient(config, tunnel, encrypted); }
+    catch (error) {
+      if (!/does not support ssl/i.test(error.message || "")) throw error;
+      return connectPgClient(config, tunnel, false);
+    }
+  }
+  if (mode === "allow") {
+    try { return await connectPgClient(config, tunnel, false); }
+    catch (error) {
+      if (!/no encryption|ssl off|requires ssl/i.test(error.message || "")) throw error;
+      return connectPgClient(config, tunnel, encrypted);
+    }
+  }
+  return connectPgClient(config, tunnel, encrypted);
+}
+
+async function createPgSession(rawConfig, onTerminated = null, applicationName = "Quarry") {
+  const config = { ...normalizeDbConfig(rawConfig), applicationName };
+  let ssh = null;
+  let tunnel = null;
+  let client = null;
+  const closeTransport = async () => {
+    if (tunnel) await tunnel.close().catch(() => {});
+    if (ssh) ssh.end();
   };
 
-  clientConfig.host = tunnel?.host || config.host;
-  clientConfig.port = tunnel?.port || config.port;
+  try {
+    if (config.ssh?.enabled) {
+      ssh = await connectSsh(config.ssh);
+      tunnel = await createSshTunnel(ssh, config.host, config.port);
+    }
+    client = await connectWithSslMode(config, tunnel);
+    // RDS Proxy rejects statement_timeout in the startup packet; set it after connecting.
+    await client.query("SET statement_timeout = 120000");
+    if (config.initSql.trim()) {
+      try { await client.query(config.initSql); }
+      catch (error) {
+        error.stage = "init";
+        error.message = `Startup SQL failed: ${error.message}`;
+        throw error;
+      }
+    }
+  } catch (error) {
+    await client?.end().catch(() => {});
+    await closeTransport();
+    if (!error.stage) error.stage = connectionStage(error);
+    throw error;
+  }
 
-  const client = new PgClient(clientConfig);
   const session = {
     client,
     closed: false,
     lastError: null,
+    tls: Boolean(client.connection?.stream?.encrypted),
     close: async () => {
       session.closed = true;
       await client.end().catch(() => {});
-      if (tunnel) await tunnel.close().catch(() => {});
-      if (ssh) ssh.end();
+      await closeTransport();
     }
   };
   const markTerminated = (error = null) => {
@@ -506,25 +643,16 @@ async function createPgSession(rawConfig, onTerminated = null) {
   };
   client.on("error", markTerminated);
   client.on("end", () => markTerminated());
-  try {
-    await withTimeout(
-      client.connect(),
-      connectionTimeoutMs,
-      "PostgreSQL connection",
-      () => session.close()
-    );
-    // RDS Proxy rejects statement_timeout in the startup packet; set it after connecting.
-    await client.query("SET statement_timeout = 120000");
-  } catch (error) {
-    await session.close().catch(() => {});
-    throw error;
-  }
-
   return session;
 }
 
-function pgSessionKey(rawConfig) {
-  return stableHash(normalizeDbConfig(rawConfig));
+function transactionState(client) {
+  return { I: "idle", T: "active", E: "failed" }[client?.quarryTxStatus] || "idle";
+}
+
+function pgSessionKey(rawConfig, purpose = "main") {
+  const config = normalizeDbConfig(rawConfig);
+  return stableHash(purpose === "main" ? config : [config, purpose]);
 }
 
 async function closePgSession(entry) {
@@ -533,8 +661,8 @@ async function closePgSession(entry) {
   await entry.session?.close?.().catch(() => {});
 }
 
-async function getCachedPgSession(config) {
-  const key = pgSessionKey(config);
+async function getCachedPgSession(config, purpose = "main") {
+  const key = pgSessionKey(config, purpose);
   let entry = pgSessionCache.get(key);
   if (entry?.session?.closed) {
     pgSessionCache.delete(key);
@@ -549,7 +677,7 @@ async function getCachedPgSession(config) {
         pgSessionCache.delete(key);
         closePgSession(entry).catch(() => {});
       }
-    });
+    }, purpose === "main" ? "Quarry" : `Quarry (${purpose})`);
     pgSessionCache.set(key, entry);
     try {
       entry.session = await entry.promise;
@@ -607,12 +735,15 @@ function buildTableDdlFromInfo(info, customTypes = []) {
     lines.push("");
   }
 
-  lines.push("-- Table Definition");
   if (info.relkind === "v" || info.relkind === "m") {
-    lines.push(`-- ${info.kind} DDL is not expanded yet.`);
-    lines.push(`-- Use database export for table DDL, or inspect this view in SQL.`);
+    const body = String(info.view_definition || "").trim().replace(/;$/, "");
+    lines.push(`-- ${info.relkind === "m" ? "Materialized view" : "View"} Definition`);
+    lines.push(info.relkind === "m"
+      ? `CREATE MATERIALIZED VIEW ${qualifiedName(info.schema, info.table)} AS\n${body}\nWITH DATA;`
+      : `CREATE OR REPLACE VIEW ${qualifiedName(info.schema, info.table)} AS\n${body};`);
     return lines.join("\n").trim();
   }
+  lines.push("-- Table Definition");
 
   const columnLines = info.columns.map((column) => {
     const typeSql = column.is_enum
@@ -649,8 +780,8 @@ function buildTableDdlFromInfo(info, customTypes = []) {
   return lines.join("\n").trim();
 }
 
-async function withPg(config, task) {
-  const { key, entry, session } = await getCachedPgSession(config);
+async function withPg(config, task, purpose = "main") {
+  const { key, entry, session } = await getCachedPgSession(config, purpose);
   // A shared pg Client serializes statements, not complete transactions. Serialize
   // each operation so another request cannot run between BEGIN and COMMIT.
   const previous = entry.tail || Promise.resolve();
@@ -681,10 +812,75 @@ async function testConnection(config) {
         current_user as "user",
         inet_server_addr()::text as host,
         inet_server_port() as port,
-        version() as version
+        version() as version,
+        current_setting('server_version') as server_version
     `);
-    return result.rows[0];
+    return { ...result.rows[0], tls: Boolean(client.connection?.stream?.encrypted) };
   });
+}
+
+const diagnosticStepLabels = {
+  dns: "Resolve host",
+  ssh: "SSH tunnel",
+  tcp: "Reach server",
+  tls: "TLS",
+  auth: "Authenticate",
+  database: "Open database",
+  init: "Startup SQL"
+};
+
+/**
+ * Connects on a fresh session and reports each step, so the dialog can show
+ * exactly where a connection fails. Never reuses or poisons the cached session.
+ */
+async function diagnoseConnection(rawConfig) {
+  const config = normalizeDbConfig(rawConfig);
+  const steps = [];
+  const mark = (id, status, detail = "", ms = null) => steps.push({ id, label: diagnosticStepLabels[id], status, detail, ms });
+  const startedAt = performance.now();
+  const lookupHost = config.ssh?.enabled ? config.ssh.host : config.host;
+  try {
+    const t0 = performance.now();
+    if (!lookupHost) throw Object.assign(new Error(config.ssh?.enabled ? "SSH host is required." : "Host is required."), { stage: "dns" });
+    if (!net.isIP(lookupHost) && lookupHost !== "localhost") {
+      const address = await dns.lookup(lookupHost).catch((error) => { error.stage = "dns"; throw error; });
+      mark("dns", "ok", `${lookupHost} → ${address.address}`, Math.round(performance.now() - t0));
+    } else mark("dns", "ok", lookupHost, 0);
+  } catch (error) {
+    mark("dns", "error", error.message);
+    return { success: false, stage: "dns", error: error.message, steps };
+  }
+  let session = null;
+  const connectStarted = performance.now();
+  try {
+    session = await createPgSession(config);
+    const elapsed = Math.round(performance.now() - connectStarted);
+    if (config.ssh?.enabled) mark("ssh", "ok", `${config.ssh.username || "user"}@${config.ssh.host}:${config.ssh.port || 22}`);
+    mark("tcp", "ok", `${config.host}:${config.port}`, elapsed);
+    mark("tls", session.tls ? "ok" : "skipped", session.tls ? `Encrypted · ${config.sslMode}` : `Not encrypted · ${config.sslMode}`);
+    mark("auth", "ok", config.user);
+    const roundTrip = performance.now();
+    const result = await session.client.query(`select current_database() as database, current_user as "user", current_setting('server_version') as server_version, version() as version`);
+    const info = result.rows[0];
+    mark("database", "ok", info.database, Math.round(performance.now() - roundTrip));
+    if (config.initSql.trim()) mark("init", "ok", "Ran successfully");
+    return {
+      success: true,
+      steps,
+      server: { ...info, tls: session.tls, latencyMs: Math.round(performance.now() - roundTrip), connectMs: elapsed, totalMs: Math.round(performance.now() - startedAt) }
+    };
+  } catch (error) {
+    const stage = connectionStage(error) || "tcp";
+    const order = ["ssh", "tcp", "tls", "auth", "database", "init"].filter((id) => id !== "ssh" || config.ssh?.enabled);
+    for (const id of order) {
+      if (id === stage) { mark(id, "error", formatErrorMessage(error, config)); break; }
+      if (id === "tls" && config.sslMode === "disable") mark(id, "skipped", "SSL disabled");
+      else mark(id, "ok", "");
+    }
+    return { success: false, stage, error: formatErrorMessage(error, config), code: error.code || null, steps };
+  } finally {
+    await session?.close().catch(() => {});
+  }
 }
 
 async function listDatabases(config) {
@@ -740,11 +936,13 @@ async function loadSchema(config) {
         greatest(c.reltuples::bigint, 0) as estimated_rows,
         pg_size_pretty(pg_relation_size(c.oid)) as table_size,
         pg_size_pretty(pg_total_relation_size(c.oid)) as total_size,
-        obj_description(c.oid, 'pg_class') as comment
+        obj_description(c.oid, 'pg_class') as comment,
+        case when c.relkind in ('v', 'm') then pg_get_viewdef(c.oid, true) end as view_definition
       from pg_class c
       join pg_namespace n on n.oid = c.relnamespace
       where n.nspname not in ('pg_catalog', 'information_schema')
         and c.relkind in ('r', 'v', 'm', 'f', 'p')
+        and not c.relispartition
       order by n.nspname, c.relkind, c.relname
     `);
     const columnResult = await client.query(`
@@ -823,6 +1021,56 @@ async function loadSchema(config) {
       where schemaname not in ('pg_catalog', 'information_schema')
       order by schemaname, tablename, indexname
     `);
+    const [namespaceResult, functionResult, sequenceResult, triggerResult] = await Promise.all([
+      client.query(`
+        select nspname as name
+        from pg_namespace
+        where nspname not like 'pg\\_%' and nspname <> 'information_schema'
+        order by nspname
+      `),
+      client.query(`
+        select
+          n.nspname as schema,
+          p.proname as name,
+          p.oid::text as oid,
+          pg_get_function_identity_arguments(p.oid) as args,
+          case p.prokind when 'p' then 'procedure' when 'a' then 'aggregate' when 'w' then 'window' else 'function' end as kind,
+          pg_get_function_result(p.oid) as result,
+          l.lanname as language
+        from pg_proc p
+        join pg_namespace n on n.oid = p.pronamespace
+        join pg_language l on l.oid = p.prolang
+        where n.nspname not in ('pg_catalog', 'information_schema')
+          and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+        order by n.nspname, p.proname, args
+      `),
+      client.query(`
+        select
+          n.nspname as schema,
+          c.relname as name,
+          c.oid::text as oid,
+          (select dn.nspname || '.' || dc.relname || '.' || a.attname
+             from pg_depend d
+             join pg_class dc on dc.oid = d.refobjid
+             join pg_namespace dn on dn.oid = dc.relnamespace
+             join pg_attribute a on a.attrelid = d.refobjid and a.attnum = d.refobjsubid
+            where d.classid = 'pg_class'::regclass and d.objid = c.oid and d.deptype in ('a', 'i')
+            limit 1) as owned_by
+        from pg_class c
+        join pg_namespace n on n.oid = c.relnamespace
+        where c.relkind = 'S' and n.nspname not in ('pg_catalog', 'information_schema')
+        order by n.nspname, c.relname
+      `),
+      client.query(`
+        select n.nspname as table_schema, c.relname as table_name, t.tgname as name, t.oid::text as oid,
+               pg_get_triggerdef(t.oid, true) as definition, t.tgenabled <> 'D' as enabled
+        from pg_trigger t
+        join pg_class c on c.oid = t.tgrelid
+        join pg_namespace n on n.oid = c.relnamespace
+        where not t.tgisinternal and n.nspname not in ('pg_catalog', 'information_schema')
+        order by n.nspname, c.relname, t.tgname
+      `)
+    ]);
     const enumResult = await client.query(`
       select
         n.nspname as schema,
@@ -868,11 +1116,19 @@ async function loadSchema(config) {
         table_size: table.table_size,
         total_size: table.total_size,
         comment: table.comment,
+        view_definition: table.view_definition,
         primaryKey: [],
         columns: [],
         constraints: [],
-        indexes: []
+        indexes: [],
+        triggers: []
       };
+    }
+    for (const namespace of namespaceResult.rows) {
+      if (!schemas.has(namespace.name)) schemas.set(namespace.name, []);
+    }
+    for (const trigger of triggerResult.rows) {
+      infoMap[`${trigger.table_schema}.${trigger.table_name}`]?.triggers.push({ name: trigger.name, oid: trigger.oid, definition: trigger.definition, enabled: trigger.enabled });
     }
 
     for (const column of columnResult.rows) {
@@ -949,12 +1205,18 @@ async function loadSchema(config) {
       if (item) item.primaryKey = info.primaryKey;
     }
 
+    const functions = functionResult.rows;
+    const sequences = sequenceResult.rows;
     return {
-      schemas: [...schemas.entries()].map(([name, tables]) => ({ name, tables })),
+      schemas: [...schemas.entries()]
+        .sort(([a], [b]) => a.localeCompare(b))
+        .map(([name, tables]) => ({ name, tables })),
       catalog: {
-        hash: stableHash({ infoMap, customTypes }),
+        hash: stableHash({ infoMap, customTypes, functions, sequences }),
         tables: infoMap,
-        customTypes
+        customTypes,
+        functions,
+        sequences
       }
     };
   });
@@ -982,10 +1244,22 @@ function buildFilterWhere(filters = [], values = [], filterJoin = "and") {
 
   for (const filter of filters) {
     if (!filter?.enabled || !filter.column || !filter.operator) continue;
-    const column = quoteIdent(filter.column);
     const operator = String(filter.operator).toUpperCase();
     const value = filter.value ?? "";
     const value2 = filter.value2 ?? "";
+    if (operator === "SQL" || filter.column === "__sql__") {
+      const condition = String(value).trim();
+      if (!condition) continue;
+      assertSingleCondition(condition);
+      clauses.push(condition);
+      continue;
+    }
+    if (filter.column === "__any__") {
+      values.push(`%${value}%`);
+      clauses.push(`_q::text ${operator.startsWith("NOT") ? "NOT ILIKE" : "ILIKE"} $${values.length}`);
+      continue;
+    }
+    const column = quoteIdent(filter.column);
 
     if (opMap[operator]) {
       values.push(value);
@@ -1033,13 +1307,53 @@ function buildFilterWhere(filters = [], values = [], filterJoin = "and") {
   return clauses.length ? `where ${clauses.map((clause) => `(${clause})`).join(joiner)}` : "";
 }
 
-function buildSortOrder(sort = {}) {
-  if (!sort?.column) return "";
-  const direction = String(sort.direction || "desc").toLowerCase() === "asc" ? "asc" : "desc";
-  return `order by ${quoteIdent(sort.column)} ${direction} nulls last`;
+/** A raw filter is spliced into WHERE, so it must stay one balanced expression. */
+function assertSingleCondition(condition) {
+  const tokens = tokenizeSql(condition);
+  let depth = 0;
+  for (const token of tokens) {
+    if (token.type === "punct" && token.text === ";") throw new Error("A SQL filter must be a single condition without semicolons.");
+    if (token.text === "(" && token.type === "punct") depth++;
+    if (token.text === ")" && token.type === "punct") depth--;
+    if (depth < 0) throw new Error("A SQL filter has an unmatched closing parenthesis.");
+  }
+  if (depth !== 0) throw new Error("A SQL filter has an unclosed parenthesis.");
+  const last = tokens.at(-1);
+  if (last && (last.type === "comment" || /^(--|\/\*)/.test(last.text))) throw new Error("End the SQL filter before any comment.");
 }
 
-async function loadTableData(config, schema, table, limit = 300, offset = 0, filters = [], filterJoin = "and", sort = {}, knownPrimaryKey = []) {
+/** Sort keys from the UI: [{column, direction}], first key wins. */
+function normalizeSorts(sorts, sort) {
+  const list = Array.isArray(sorts) ? sorts : sort?.column ? [sort] : [];
+  const seen = new Set();
+  return list
+    .filter((item) => item?.column && typeof item.column === "string" && !seen.has(item.column) && seen.add(item.column))
+    .slice(0, 8)
+    .map((item) => ({ column: item.column, direction: String(item.direction || "asc").toLowerCase() === "desc" ? "desc" : "asc" }));
+}
+
+/** Renders a parameterized statement with literal values, for review dialogs only. */
+function inlineParameters(sql, values = []) {
+  let output = "";
+  let cursor = 0;
+  for (const token of tokenizeSql(sql)) {
+    if (token.type !== "param") continue;
+    const value = values[Number(token.text.slice(1)) - 1];
+    output += sql.slice(cursor, token.start) + sqlLiteral(value);
+    cursor = token.end;
+  }
+  return output + sql.slice(cursor);
+}
+
+function sqlLiteral(value) {
+  if (value === null || value === undefined) return "NULL";
+  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value === "object") return quoteLiteral(JSON.stringify(value));
+  return quoteLiteral(value);
+}
+
+async function loadTableData(config, schema, table, limit = 300, offset = 0, filters = [], filterJoin = "and", sort = {}, knownPrimaryKey = [], sorts = null) {
   const startedAt = performance.now();
   const safeLimit = Math.min(Math.max(Number(limit) || 300, 1), 1000);
   const safeOffset = Math.max(Number(offset) || 0, 0);
@@ -1049,18 +1363,24 @@ async function loadTableData(config, schema, table, limit = 300, offset = 0, fil
       FROM pg_index i JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
       WHERE i.indrelid = $1::regclass AND i.indisprimary ORDER BY array_position(i.indkey, a.attnum)`, [tableSql]);
     const primaryKey = pkResult.rows.map((row) => row.column_name);
-    const sortColumns = sort?.column ? [sort.column, ...primaryKey.filter((column) => column !== sort.column)] : primaryKey;
-    const orderSql = sortColumns.length ? `ORDER BY ${sortColumns.map((column, index) => `${quoteIdent(column)} ${index === 0 && sort?.column && sort.direction === "desc" ? "DESC" : "ASC"}`).join(", ")}` : "";
+    const sortKeys = normalizeSorts(sorts, sort);
+    const stableKeys = primaryKey.filter((column) => !sortKeys.some((item) => item.column === column)).map((column) => ({ column, direction: "asc" }));
+    const orderKeys = [...sortKeys, ...stableKeys];
+    const orderSql = orderKeys.length
+      ? `ORDER BY ${orderKeys.map((item) => `${quoteIdent(item.column)} ${item.direction === "desc" ? "DESC NULLS LAST" : "ASC NULLS FIRST"}`).join(", ")}`
+      : "";
     const values = [];
     const whereSql = buildFilterWhere(filters, values, filterJoin);
 
     const countValues = [...values];
-    const countSql = `select count(*)::bigint as count from ${tableSql} ${whereSql}`;
+    // The alias lets "any column" filters cast the whole row to text.
+    const countSql = `select count(*)::bigint as count from ${tableSql} as _q ${whereSql}`;
+    const displaySql = `SELECT * FROM ${tableSql} AS _q ${whereSql ? `${inlineParameters(whereSql, values)} ` : ""}${orderSql ? `${orderSql} ` : ""}LIMIT ${safeLimit} OFFSET ${safeOffset}`;
     values.push(safeLimit + 1, safeOffset);
-    const sql = `select * from ${tableSql} ${whereSql} ${orderSql} limit $${values.length - 1} offset $${values.length}`;
+    const sql = `select * from ${tableSql} as _q ${whereSql} ${orderSql} limit $${values.length - 1} offset $${values.length}`;
     const dataResult = await client.query(sql, values);
-    const countResult = await client.query(countSql, countValues);
-
+    // Always use the extended protocol so a raw filter can never run a second statement.
+    const countResult = await client.query({ text: countSql, values: countValues, queryMode: "extended" });
 
     const rows = dataResult.rows.slice(0, safeLimit);
     return {
@@ -1068,12 +1388,15 @@ async function loadTableData(config, schema, table, limit = 300, offset = 0, fil
       schema,
       table,
       sql,
+      displaySql,
       elapsedMs: Math.round(performance.now() - startedAt),
       limit: safeLimit,
       offset: safeOffset,
       totalRows: Number(countResult.rows[0]?.count || 0),
       hasMore: dataResult.rows.length > safeLimit,
-      primaryKey
+      primaryKey,
+      sorts: sortKeys,
+      stableOrder: primaryKey.length > 0
     };
   });
 }
@@ -1450,9 +1773,38 @@ async function importRows(config, schema, table, rows = []) {
   });
 }
 
-async function runQuery(config, sql, queryId = null) {
-  if (!sql || !sql.trim()) throw new Error("SQL is empty.");
+function normalizeStatements(statements) {
+  if (!Array.isArray(statements) || !statements.length) throw new Error("SQL is empty.");
+  if (statements.length > 100000) throw new Error("Too many statements in one request.");
+  return statements.map((statement) => {
+    const sql = typeof statement === "string" ? statement : statement?.sql;
+    if (typeof sql !== "string" || !sql.trim()) throw new Error("Every statement needs SQL text.");
+    const params = Array.isArray(statement?.params) ? statement.params.map((value) => (value === null || value === undefined ? null : String(value))) : [];
+    return { sql, params };
+  });
+}
+
+function statementError(error, statementIndex, config) {
+  return {
+    statementIndex,
+    message: formatErrorMessage(error, config),
+    code: error.code || null,
+    position: Number(error.position) || null,
+    detail: error.detail || null,
+    hint: error.hint || null
+  };
+}
+
+/**
+ * Runs statements one by one on the connection's session, so each result, notice
+ * and failure stays attributed to its statement. Statements after a failure are
+ * skipped unless continueOnError is set; cancellation stops before the next one.
+ */
+async function runQuery(config, sqlOrStatements, queryId = null, options = {}) {
+  const statements = normalizeStatements(Array.isArray(sqlOrStatements) ? sqlOrStatements : [sqlOrStatements]);
   if (queryId && queryJobs.has(queryId)) throw new Error("This query is already running.");
+  const continueOnError = Boolean(options.continueOnError);
+  const maxErrors = Math.min(Math.max(Number(options.maxErrors) || 10, 1), 100);
   const startedAt = performance.now();
   const key = pgSessionKey(config);
   const cancellationKey = JSON.stringify([key, queryId]);
@@ -1464,12 +1816,83 @@ async function runQuery(config, sql, queryId = null) {
     return await withPg(config, async (client) => {
       if (job.cancelled) throw new Error("Query cancelled before execution.");
       job.pid = client.processID;
+      const results = [];
+      const errors = [];
+      const notices = [];
+      let executed = 0, failed = 0, cancelled = false, interrupted = 0, currentIndex = 0;
+      const onNotice = (notice) => { if (notices.length < 500) notices.push({ statementIndex: currentIndex, severity: notice.severity || "NOTICE", message: notice.message }); };
+      client.on("notice", onNotice);
       try {
-        const result = await client.query(sql);
-        return { elapsedMs: Math.round(performance.now() - startedAt), results: resultSetToPayload(result) };
-      } finally { job.done = true; job.pid = null; if (job.cancelWait) await job.cancelWait.catch(() => {}); }
+        for (let index = 0; index < statements.length; index++) {
+          if (job.cancelled) { cancelled = true; break; }
+          currentIndex = index;
+          const statement = statements[index];
+          const statementStarted = performance.now();
+          try {
+            const result = statement.params.length
+              ? await client.query(statement.sql, statement.params)
+              : await client.query(statement.sql);
+            const elapsedMs = Math.round(performance.now() - statementStarted);
+            for (const payload of resultSetToPayload(result)) results.push({ ...payload, statementIndex: index, elapsedMs });
+            executed++;
+          } catch (error) {
+            if (job.cancelled || error.code === "57014") {
+              cancelled = true;
+              interrupted = 1;
+              errors.push({ ...statementError(error, index, config), message: "Cancelled by user." });
+              break;
+            }
+            failed++;
+            if (errors.length < maxErrors) errors.push(statementError(error, index, config));
+            if (!continueOnError || /^08/.test(error.code || "")) { if (/^08/.test(error.code || "")) throw error; break; }
+          }
+        }
+      } finally {
+        client.off("notice", onNotice);
+        job.done = true; job.pid = null;
+        if (job.cancelWait) await job.cancelWait.catch(() => {});
+      }
+      return {
+        elapsedMs: Math.round(performance.now() - startedAt),
+        results,
+        errors,
+        notices,
+        executed,
+        failed,
+        cancelled,
+        skipped: statements.length - executed - failed - interrupted,
+        total: statements.length,
+        transaction: transactionState(client)
+      };
     });
   } finally { if (queryId) queryJobs.delete(queryId); }
+}
+
+/** Runs reviewed statements, by default atomically. Used by structure, role and other reviewed changes. */
+async function executeStatements(config, rawStatements, options = {}) {
+  const statements = normalizeStatements(rawStatements);
+  const atomic = options.atomic !== false;
+  return withPg(config, async (client) => {
+    if (atomic && transactionState(client) !== "idle") throw new Error("This connection has an open transaction. Commit or roll it back in the SQL editor first.");
+    const startedAt = performance.now();
+    const results = [];
+    if (atomic) await client.query("begin");
+    let index = 0;
+    try {
+      for (; index < statements.length; index++) {
+        const { sql, params } = statements[index];
+        const result = params.length ? await client.query(sql, params) : await client.query(sql);
+        for (const payload of resultSetToPayload(result)) results.push({ command: payload.command, rowCount: payload.rowCount, statementIndex: index });
+      }
+      if (atomic) await client.query("commit");
+      return { executed: statements.length, results, atomic, elapsedMs: Math.round(performance.now() - startedAt) };
+    } catch (error) {
+      if (atomic) await client.query("rollback").catch(() => {});
+      error.statementIndex = index;
+      error.rolledBack = atomic;
+      throw error;
+    }
+  });
 }
 
 async function cancelQuery(config, queryId) {
@@ -1513,66 +1936,124 @@ async function exportTableData(config, schema, table) {
   });
 }
 
-async function commitTableEdits(config, schema, table, primaryKey, changes = []) {
-  if (!Array.isArray(changes) || !changes.length) return { updated: 0, inserted: 0, deleted: 0 };
-  return withPg(config, async (client) => {
-    const tableSql = qualifiedName(schema, table);
-    const pk = await client.query(`SELECT a.attname AS name FROM pg_index i
-      JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
-      WHERE i.indrelid = $1::regclass AND i.indisprimary ORDER BY array_position(i.indkey, a.attnum)`, [tableSql]);
-    const keys = pk.rows.map((row) => row.name);
-    const columnInfo = await client.query("SELECT attname, format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped", [tableSql]);
-    const columnTypes = new Map(columnInfo.rows.map((column) => [column.attname, column.type]));
-    if (!keys.length) throw new Error("A primary key is required for row changes.");
-    // Coalesce cell changes by original row identity. A PK change and other edits
-    // must be sent in the same UPDATE, never as sequential UPDATE statements.
-    const groups = new Map();
-    const inserts = [];
-    for (const change of changes) {
-      if (change?.action === "insert") { inserts.push(change); continue; }
-      if (!change?.pkValues || keys.some((key) => !Object.hasOwn(change.pkValues, key))) throw new Error("Missing primary key values. Reload the table before editing.");
-      const identity = JSON.stringify(keys.map((key) => change.pkValues[key]));
-      if (!groups.has(identity)) groups.set(identity, { pkValues: change.pkValues, updates: new Map(), originals: new Map(), action: "update" });
-      const group = groups.get(identity);
-      if (["delete", "deleteCascade", "deleteIgnoreFk"].includes(change.action)) group.action = change.action;
-      else {
-        if (!change.column) throw new Error("Missing edit column.");
-        group.updates.set(change.column, change.value);
-        if (Object.hasOwn(change, "originalValue") && !group.originals.has(change.column)) group.originals.set(change.column, change.originalValue);
+/**
+ * Turns pending grid changes into the exact statements that will run. The same
+ * plan feeds the review dialog (dryRun) and the commit, so they cannot drift.
+ */
+async function planTableEdits(client, schema, table, changes) {
+  const tableSql = qualifiedName(schema, table);
+  const pk = await client.query(`SELECT a.attname AS name FROM pg_index i
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+    WHERE i.indrelid = $1::regclass AND i.indisprimary ORDER BY array_position(i.indkey, a.attnum)`, [tableSql]);
+  const keys = pk.rows.map((row) => row.name);
+  const columnInfo = await client.query("SELECT attname, format_type(atttypid, atttypmod) AS type FROM pg_attribute WHERE attrelid = $1::regclass AND attnum > 0 AND NOT attisdropped", [tableSql]);
+  const columnTypes = new Map(columnInfo.rows.map((column) => [column.attname, column.type]));
+  // Coalesce cell changes by original row identity. A PK change and other edits
+  // must be sent in the same UPDATE, never as sequential UPDATE statements.
+  const groups = new Map();
+  const inserts = [];
+  for (const change of changes) {
+    if (change?.action === "insert") { inserts.push(change); continue; }
+    if (!keys.length) throw new Error("This table has no primary key. New rows can be inserted, but existing rows cannot be edited or deleted from the grid. Use SQL instead.");
+    if (!change?.pkValues || keys.some((key) => !Object.hasOwn(change.pkValues, key))) throw new Error("Missing primary key values. Reload the table before editing.");
+    const identity = JSON.stringify(keys.map((key) => change.pkValues[key]));
+    if (!groups.has(identity)) groups.set(identity, { pkValues: change.pkValues, updates: new Map(), originals: new Map(), action: "update" });
+    const group = groups.get(identity);
+    if (["delete", "deleteCascade", "deleteIgnoreFk"].includes(change.action)) group.action = change.action;
+    else {
+      if (!change.column) throw new Error("Missing edit column.");
+      if (!columnTypes.has(change.column)) throw new Error(`Column ${change.column} no longer exists. Reload the table.`);
+      group.updates.set(change.column, change.value);
+      if (Object.hasOwn(change, "originalValue") && !group.originals.has(change.column)) group.originals.set(change.column, change.originalValue);
+    }
+  }
+  const statements = [];
+  if (changes.some((change) => change?.action === "deleteIgnoreFk")) {
+    statements.push({ sql: "SET LOCAL session_replication_role = replica", values: [], kind: "setting" });
+  }
+  for (const group of groups.values()) {
+    const values = [];
+    const placeholder = (value) => { values.push(value); return `$${values.length}`; };
+    let statement;
+    if (group.action.startsWith("delete")) statement = `DELETE FROM ${tableSql}`;
+    else statement = `UPDATE ${tableSql} SET ${[...group.updates].map(([column, value]) => `${quoteIdent(column)} = ${placeholder(value)}`).join(", ")}`;
+    const where = keys.map((key) => `${quoteIdent(key)} IS NOT DISTINCT FROM ${placeholder(group.pkValues[key])}`);
+    if (group.action === "update") {
+      // to_jsonb supports equality for json as well as jsonb and other types.
+      for (const [column, value] of group.originals) {
+        where.push(`to_jsonb(${quoteIdent(column)}) IS NOT DISTINCT FROM to_jsonb(${placeholder(value)}::${columnTypes.get(column)})`);
       }
     }
+    statements.push({ sql: `${statement} WHERE ${where.join(" AND ")}`, values, kind: group.action.startsWith("delete") ? "delete" : "update", expectOne: true });
+  }
+  for (const change of inserts) {
+    const columns = Object.keys(change.values || {}).filter((column) => !column.startsWith("__"));
+    const values = columns.map((column) => change.values[column]);
+    const sql = columns.length ? `INSERT INTO ${tableSql} (${columns.map(quoteIdent).join(", ")}) VALUES (${values.map((_, index) => `$${index + 1}`).join(", ")})` : `INSERT INTO ${tableSql} DEFAULT VALUES`;
+    statements.push({ sql, values, kind: "insert" });
+  }
+  return { statements, keys };
+}
+
+async function commitTableEdits(config, schema, table, primaryKey, changes = [], options = {}) {
+  if (!Array.isArray(changes) || !changes.length) return { updated: 0, inserted: 0, deleted: 0, statements: [] };
+  return withPg(config, async (client) => {
+    const plan = await planTableEdits(client, schema, table, changes);
+    if (options.dryRun) {
+      return { statements: plan.statements.map((statement) => inlineParameters(statement.sql, statement.values)), primaryKey: plan.keys };
+    }
+    if (transactionState(client) !== "idle") throw new Error("This connection has an open transaction from the SQL editor. Commit or roll it back before saving grid changes.");
     await client.query("begin");
     try {
-      if (changes.some((change) => change?.action === "deleteIgnoreFk")) await client.query("set local session_replication_role = replica");
       let updated = 0, inserted = 0, deleted = 0;
-      for (const group of groups.values()) {
-        const values = [];
-        const placeholder = (value) => { values.push(value); return `$${values.length}`; };
-        let statement;
-        if (group.action.startsWith("delete")) statement = `DELETE FROM ${tableSql}`;
-        else statement = `UPDATE ${tableSql} SET ${[...group.updates].map(([column, value]) => `${quoteIdent(column)} = ${placeholder(value)}`).join(", ")}`;
-        const where = keys.map((key) => `${quoteIdent(key)} IS NOT DISTINCT FROM ${placeholder(group.pkValues[key])}`);
-        if (group.action === "update") {
-          // to_jsonb supports equality for json as well as jsonb and other types.
-          for (const [column, value] of group.originals) {
-            if (!columnTypes.has(column)) throw new Error("This column no longer exists. Reload the table.");
-            where.push(`to_jsonb(${quoteIdent(column)}) IS NOT DISTINCT FROM to_jsonb(${placeholder(value)}::${columnTypes.get(column)})`);
-          }
-        }
-        const result = await client.query(`${statement} WHERE ${where.join(" AND ")}`, values);
-        if (result.rowCount !== 1) throw new Error("This row was changed or removed since loading. No edits were saved. Review your changes, then discard and refresh.");
-        if (group.action.startsWith("delete")) deleted++; else updated++;
-      }
-      for (const change of inserts) {
-        const columns = Object.keys(change.values || {}).filter((column) => !column.startsWith("__"));
-        const values = columns.map((column) => change.values[column]);
-        const sql = columns.length ? `INSERT INTO ${tableSql} (${columns.map(quoteIdent).join(", ")}) VALUES (${values.map((_, index) => `$${index + 1}`).join(", ")})` : `INSERT INTO ${tableSql} DEFAULT VALUES`;
-        const result = await client.query(sql, values);
-        inserted += result.rowCount || 0;
+      for (const statement of plan.statements) {
+        const result = await client.query(statement.sql, statement.values);
+        if (statement.expectOne && result.rowCount !== 1) throw new Error("This row was changed or removed since loading. No edits were saved. Review your changes, then discard and refresh.");
+        if (statement.kind === "delete") deleted++;
+        else if (statement.kind === "update") updated++;
+        else if (statement.kind === "insert") inserted += result.rowCount || 0;
       }
       await client.query("commit");
       return { updated, inserted, deleted };
     } catch (error) { await client.query("rollback").catch(() => {}); throw error; }
+  });
+}
+
+/** CREATE statements for functions and sequences, for the sidebar's "Open definition". */
+async function loadObjectDdl(config, kind, oid) {
+  if (!/^\d+$/.test(String(oid || ""))) throw new Error("Invalid object id.");
+  return withPg(config, async (client) => {
+    if (["function", "procedure", "aggregate", "window"].includes(kind)) {
+      if (kind === "aggregate") {
+        const result = await client.query("select format('-- Aggregate %s(%s) returns %s', p.oid::regproc, pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid)) as ddl from pg_proc p where p.oid = $1::oid", [oid]);
+        return result.rows[0]?.ddl || "";
+      }
+      const result = await client.query("select pg_get_functiondef($1::oid) as ddl", [oid]);
+      return `${String(result.rows[0]?.ddl || "").trim()};`;
+    }
+    if (kind === "sequence") {
+      const result = await client.query(`
+        select s.schemaname, s.sequencename, s.data_type::text as data_type, s.start_value, s.min_value, s.max_value,
+               s.increment_by, s.cycle, s.cache_size, s.last_value
+        from pg_sequences s
+        join pg_class c on c.relname = s.sequencename
+        join pg_namespace n on n.oid = c.relnamespace and n.nspname = s.schemaname
+        where c.oid = $1::oid`, [oid]);
+      const row = result.rows[0];
+      if (!row) throw new Error("Sequence not found.");
+      return [
+        `-- Last value: ${row.last_value ?? "not yet used"}`,
+        `CREATE SEQUENCE ${qualifiedName(row.schemaname, row.sequencename)}`,
+        `  AS ${row.data_type}`,
+        `  INCREMENT BY ${row.increment_by}`,
+        `  MINVALUE ${row.min_value}`,
+        `  MAXVALUE ${row.max_value}`,
+        `  START WITH ${row.start_value}`,
+        `  CACHE ${row.cache_size}`,
+        `  ${row.cycle ? "CYCLE" : "NO CYCLE"};`
+      ].join("\n");
+    }
+    throw new Error(`Definitions for ${kind} objects are not supported.`);
   });
 }
 
@@ -1589,24 +2070,21 @@ function dropObjectKeyword(type) {
   }
 }
 
-async function commitObjectDeletes(config, changes = []) {
-  const deletes = Array.isArray(changes)
-    ? changes.filter((change) => change?.schema && change?.name)
-    : [];
-  if (deletes.length === 0) return { dropped: 0 };
+function objectDeleteStatements(changes = []) {
+  const deletes = Array.isArray(changes) ? changes.filter((change) => change?.schema && change?.name) : [];
+  return deletes.map((change) => `DROP ${dropObjectKeyword(change.type).toUpperCase()} IF EXISTS ${qualifiedName(change.schema, change.name)}${change.cascade ? " CASCADE" : ""}`);
+}
 
+async function commitObjectDeletes(config, changes = [], options = {}) {
+  const statements = objectDeleteStatements(changes);
+  if (options.dryRun) return { statements };
+  if (statements.length === 0) return { dropped: 0 };
   return withPg(config, async (client) => {
     await client.query("begin");
     try {
-      let dropped = 0;
-      for (const change of deletes) {
-        const keyword = dropObjectKeyword(change.type);
-        const cascade = change.cascade ? " cascade" : "";
-        await client.query(`drop ${keyword} if exists ${quoteIdent(change.schema)}.${quoteIdent(change.name)}${cascade}`);
-        dropped += 1;
-      }
+      for (const statement of statements) await client.query(statement);
       await client.query("commit");
-      return { dropped };
+      return { dropped: statements.length };
     } catch (error) {
       await client.query("rollback").catch(() => {});
       throw error;
@@ -1777,16 +2255,42 @@ async function generateSql({ apiKey, model, systemPrompt, prompt, dialect, schem
   return { sql: suggestions[0]?.sql || "", suggestions };
 }
 
+const adminHelpers = {
+  // A separate session, so the admin panels never queue behind a long user query.
+  withAdminPg: (config, task) => withPg(config, task, "admin"),
+  quoteIdent,
+  quoteLiteral
+};
+
 async function routeApi(req, res, pathname) {
   let body = {};
   try {
     body = await readJson(req);
+    if (pathname.startsWith("/api/admin/")) {
+      const admin = await routeAdmin(pathname, body, adminHelpers);
+      if (admin.handled) {
+        sendJson(res, 200, { ok: true, data: admin.data });
+        return;
+      }
+    }
     if (pathname === "/api/health") {
       sendJson(res, 200, { ok: true });
       return;
     }
     if (pathname === "/api/test-connection") {
       sendJson(res, 200, { ok: true, data: await testConnection(body.config) });
+      return;
+    }
+    if (pathname === "/api/diagnose-connection") {
+      sendJson(res, 200, { ok: true, data: await diagnoseConnection(body.config) });
+      return;
+    }
+    if (pathname === "/api/execute") {
+      sendJson(res, 200, { ok: true, data: await executeStatements(body.config, body.statements, { atomic: body.atomic !== false }) });
+      return;
+    }
+    if (pathname === "/api/object-ddl") {
+      sendJson(res, 200, { ok: true, data: { ddl: await loadObjectDdl(body.config, body.kind, body.oid) } });
       return;
     }
     if (pathname === "/api/databases") {
@@ -1814,7 +2318,8 @@ async function routeApi(req, res, pathname) {
           body.filters,
           body.filterJoin,
           body.sort,
-          body.primaryKey
+          body.primaryKey,
+          body.sorts
         )
       });
       return;
@@ -1848,7 +2353,7 @@ async function routeApi(req, res, pathname) {
       return;
     }
     if (pathname === "/api/query") {
-      sendJson(res, 200, { ok: true, data: await runQuery(body.config, body.sql, body.queryId) });
+      sendJson(res, 200, { ok: true, data: await runQuery(body.config, body.statements || body.sql, body.queryId, { continueOnError: body.continueOnError, maxErrors: body.maxErrors }) });
       return;
     }
     if (pathname === "/api/cancel-query") {
@@ -1870,7 +2375,8 @@ async function routeApi(req, res, pathname) {
           body.schema,
           body.table,
           body.primaryKey,
-          body.changes
+          body.changes,
+          { dryRun: Boolean(body.dryRun) }
         )
       });
       return;
@@ -1878,7 +2384,7 @@ async function routeApi(req, res, pathname) {
     if (pathname === "/api/commit-object-deletes") {
       sendJson(res, 200, {
         ok: true,
-        data: await commitObjectDeletes(body.config, body.changes)
+        data: await commitObjectDeletes(body.config, body.changes, { dryRun: Boolean(body.dryRun) })
       });
       return;
     }
@@ -1888,7 +2394,17 @@ async function routeApi(req, res, pathname) {
     }
     sendJson(res, 404, { ok: false, error: "Unknown API route." });
   } catch (error) {
-    sendJson(res, 400, { ok: false, error: formatErrorMessage(error, body.config) });
+    sendJson(res, 400, {
+      ok: false,
+      error: formatErrorMessage(error, body.config),
+      stage: connectionStage(error) || null,
+      code: error.code || null,
+      position: Number(error.position) || null,
+      statementIndex: Number.isInteger(error.statementIndex) ? error.statementIndex : null,
+      rolledBack: Boolean(error.rolledBack),
+      detail: error.detail || null,
+      hint: error.hint || null
+    });
   }
 }
 

@@ -1,6 +1,10 @@
 // @ts-nocheck
 import { valueText, sameValue, parseCellInput, rowsForExport, rowMatches, parseCsvRows } from "./grid-values";
-import { splitSqlStatements, statementAtCursor } from "./sql-statements";
+import { splitSqlStatements, statementAtCursor, statementRanges, statementRangeAtCursor, analyzeStatement, evaluateSafety, normalizeSafeMode, safeModeLabels, safeModeRank } from "./sql-statements";
+import { findVariables, bindVariables, variableSyntaxLabels } from "./query-variables";
+import { setDialogIcons, confirmDialog, reviewDialog, variablesDialog, formDialog } from "./dialogs";
+import { openQuickOpen } from "./quick-open";
+import { createDiagramPanel } from "./erd";
 
 const storageKeys = {
   connections: "local-db-studio:connections",
@@ -10,7 +14,10 @@ const storageKeys = {
   favoriteFolders: "local-db-studio:favorite-folders",
   tableFilters: "local-db-studio:table-filters",
   drafts: "local-db-studio:sql-drafts:v1",
-  layout: "local-db-studio:layout:v1"
+  layout: "local-db-studio:layout:v1",
+  variables: "local-db-studio:query-variables",
+  connectionGroups: "local-db-studio:connection-groups",
+  hiddenColumns: "local-db-studio:hidden-columns"
 };
 
 const icons = {
@@ -41,7 +48,20 @@ const icons = {
   plug: '<svg viewBox="0 0 24 24"><path d="M12 22v-5"></path><path d="M9 8V2"></path><path d="M15 8V2"></path><path d="M6 8h12v4a6 6 0 0 1-12 0V8z"></path></svg>',
   table: '<svg viewBox="0 0 24 24"><path d="M4 5h16v14H4z"></path><path d="M4 10h16"></path><path d="M10 5v14"></path></svg>',
   info: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5"></path><path d="M12 8h.01"></path></svg>',
-  star: '<svg viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.3.9-4.5 4.4 1.1 6.2L12 17.2 6.3 20.2 7.4 14 2.9 9.6l6.3-.9L12 3z"></path></svg>'
+  star: '<svg viewBox="0 0 24 24"><path d="m12 3 2.8 5.7 6.3.9-4.5 4.4 1.1 6.2L12 17.2 6.3 20.2 7.4 14 2.9 9.6l6.3-.9L12 3z"></path></svg>',
+  lock: '<svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"></rect><path d="M8 11V8a4 4 0 0 1 8 0v3"></path></svg>',
+  alert: '<svg viewBox="0 0 24 24"><path d="M12 3 2 20h20z"></path><path d="M12 10v4"></path><path d="M12 17h.01"></path></svg>',
+  view: '<svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"></path><circle cx="12" cy="12" r="3"></circle></svg>',
+  layers: '<svg viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"></path><path d="m3 13 9 5 9-5"></path></svg>',
+  func: '<svg viewBox="0 0 24 24"><path d="M14 4h-2a3 3 0 0 0-3 3v13"></path><path d="M6 11h7"></path><path d="m15 14 5 5"></path><path d="m20 14-5 5"></path></svg>',
+  hash: '<svg viewBox="0 0 24 24"><path d="M5 9h15"></path><path d="M4 15h15"></path><path d="M10 3 8 21"></path><path d="M16 3l-2 18"></path></svg>',
+  diagram: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="6" rx="1"></rect><rect x="14" y="15" width="7" height="6" rx="1"></rect><path d="M6.5 9v4a2 2 0 0 0 2 2H14"></path></svg>',
+  activity: '<svg viewBox="0 0 24 24"><path d="M3 12h4l3 8 4-16 3 8h4"></path></svg>',
+  users: '<svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"></circle><path d="M2.5 20a6.5 6.5 0 0 1 13 0"></path><path d="M16 4.5a3.5 3.5 0 0 1 0 7"></path><path d="M18 14.5a6.5 6.5 0 0 1 3.5 5.5"></path></svg>',
+  undo: '<svg viewBox="0 0 24 24"><path d="M9 14 4 9l5-5"></path><path d="M4 9h11a5 5 0 0 1 0 10h-3"></path></svg>',
+  redo: '<svg viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"></path><path d="M20 9H9a5 5 0 0 0 0 10h3"></path></svg>',
+  columns: '<svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M9 4v16"></path><path d="M15 4v16"></path></svg>',
+  code: '<svg viewBox="0 0 24 24"><path d="m8 7-5 5 5 5"></path><path d="m16 7 5 5-5 5"></path></svg>'
 };
 
 const tagValues = ["Local", "Testing", "Development", "QA", "Staging", "Production"];
@@ -60,7 +80,12 @@ const defaultSettings = {
   aiSendSchemaInfo: true,
   aiReadOnlyOnly: false,
   rememberSecrets: true,
-  tagColors: {}
+  tagColors: {},
+  warnUnboundedWrites: true,
+  variableSyntax: "colon",
+  continueOnError: false,
+  historyLimit: 500,
+  connectionSort: "manual"
 };
 const sqlAutocompleteKeywords = [
   "SELECT", "FROM", "WHERE", "JOIN", "LEFT JOIN", "INNER JOIN", "ORDER BY", "GROUP BY", "HAVING",
@@ -964,6 +989,7 @@ function closeSqlTab(id) {
 }
 
 function workspaceMode() {
+  if (!$("#toolPane")?.hidden) return "tool";
   if (!$("#structurePane")?.hidden) return "structure";
   if (!$("#dataPane")?.hidden) return "data";
   return "sql";
@@ -1282,6 +1308,13 @@ function findSchemaTable(schemaName, tableName) {
     ?.tables.find((table) => table.name === tableName) || null;
 }
 
+const sslModeValues = ["disable", "allow", "prefer", "require", "verify-ca", "verify-full"];
+
+function connectionSslMode(connection) {
+  if (sslModeValues.includes(connection?.sslMode)) return connection.sslMode;
+  return connection?.ssl ? "require" : "disable";
+}
+
 function connectionConfig(connection = activeConnection()) {
   if (!connection) return null;
   return {
@@ -1290,7 +1323,12 @@ function connectionConfig(connection = activeConnection()) {
     database: connection.database,
     user: connection.user,
     password: connection.password || "",
-    ssl: Boolean(connection.ssl),
+    ssl: connectionSslMode(connection) !== "disable",
+    sslMode: connectionSslMode(connection),
+    sslCaPath: connection.sslCaPath || "",
+    sslCertPath: connection.sslCertPath || "",
+    sslKeyPath: connection.sslKeyPath || "",
+    initSql: connection.initSql || "",
     ssh: {
       enabled: Boolean(connection.ssh?.enabled),
       host: connection.ssh?.host || "",
@@ -1337,7 +1375,15 @@ async function api(path, payload = {}, options = {}) {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok || data.ok === false) {
-      throw new Error(data.error || `Request failed with ${response.status}`);
+      throw Object.assign(new Error(data.error || `Request failed with ${response.status}`), {
+        stage: data.stage || "",
+        code: data.code || null,
+        position: data.position || null,
+        statementIndex: data.statementIndex ?? null,
+        rolledBack: Boolean(data.rolledBack),
+        detail: data.detail || "",
+        hint: data.hint || ""
+      });
     }
     return data;
   } catch (error) {
@@ -2104,6 +2150,8 @@ function filterValueListSql(value) {
 
 function filterToSql(filter) {
   if (!filter?.enabled || !filter.column || !filter.operator) return "";
+  if (filter.column === "__sql__") return String(filter.value || "").trim();
+  if (filter.column === "__any__") return `_q::text ${String(filter.operator).startsWith("NOT") ? "NOT ILIKE" : "ILIKE"} ${quoteLiteralJs(`%${filter.value ?? ""}%`)}`;
   const column = quoteIdentJs(filter.column);
   const value = filter.value ?? "";
   const value2 = filter.value2 ?? "";
@@ -2146,10 +2194,11 @@ function tableQueryPreview(schema, table, offset, tab = activeTableTab()) {
     .filter(Boolean)
     .map((clause) => `(${clause})`)
     .join(joiner);
-  const sort = tab?.sort?.column
-    ? ` ORDER BY ${quoteIdentJs(tab.sort.column)} ${String(tab.sort.direction).toUpperCase()} NULLS LAST`
+  const sorts = tab?.sorts ?? (tab?.sort ? [tab.sort] : []);
+  const sort = sorts.length
+    ? ` ORDER BY ${sorts.map((item) => `${quoteIdentJs(item.column)} ${String(item.direction).toUpperCase()}${item.direction === "desc" ? " NULLS LAST" : " NULLS FIRST"}`).join(", ")}`
     : "";
-  return `SELECT * FROM ${qualifiedJs(schema, table)}${where ? ` WHERE ${where}` : ""}${sort} LIMIT ${pageSize} OFFSET ${Math.max(Number(offset) || 0, 0)};`;
+  return `SELECT * FROM ${qualifiedJs(schema, table)} AS _q${where ? ` WHERE ${where}` : ""}${sort} LIMIT ${pageSize} OFFSET ${Math.max(Number(offset) || 0, 0)};`;
 }
 
 function setRowInspectorVisible(visible) {
@@ -2248,7 +2297,7 @@ function setGridLoading(schema, table) {
 function updateDataRefreshButton() {
   $$(".refresh-data-action").forEach((refreshButton) => {
     const active = Boolean(state.dataRefreshLoading || activeTableTab()?.loading || state.mutationBusy);
-    refreshButton.disabled = !state.currentTable || active;
+    refreshButton.disabled = workspaceMode() === "tool" ? !activeConnection() : !state.currentTable || active;
     refreshButton.classList.toggle("loading", active);
   });
 }
@@ -2440,24 +2489,76 @@ function selectedExportConnections() {
   return state.connections.filter((connection) => selected.has(connection.id));
 }
 
+const connectionSorters = {
+  manual: null,
+  name: (a, b) => (a.name || "").localeCompare(b.name || "", undefined, { sensitivity: "base", numeric: true }),
+  tag: (a, b) => tagValues.indexOf(normalizeTag(b.tag)) - tagValues.indexOf(normalizeTag(a.tag)) || connectionSorters.name(a, b),
+  driver: (a, b) => (a.type || "postgres").localeCompare(b.type || "postgres") || connectionSorters.name(a, b),
+  recent: (a, b) => (b.lastConnectedAt || 0) - (a.lastConnectedAt || 0) || connectionSorters.name(a, b)
+};
+
+function connectionGroupState() {
+  return load(storageKeys.connectionGroups, { collapsed: {} });
+}
+
+function toggleConnectionGroup(name) {
+  const groupState = connectionGroupState();
+  save(storageKeys.connectionGroups, { ...groupState, collapsed: { ...groupState.collapsed, [name]: !groupState.collapsed[name] } });
+  renderConnections();
+}
+
 function renderConnections() {
   const list = $("#connectionList");
   const search = $("#connectionSearch").value.trim().toLowerCase();
-  const connections = state.connections.filter((connection) => {
-    return [connection.name, connection.host, connection.database, connection.user, normalizeTag(connection.tag)]
+  const sorter = connectionSorters[state.settings.connectionSort] || null;
+  const matching = state.connections.filter((connection) => {
+    return [connection.name, connection.host, connection.database, connection.user, normalizeTag(connection.tag), connection.group, connection.type || "postgres", "postgresql"]
       .join(" ")
       .toLowerCase()
       .includes(search);
   });
+  const ordered = sorter ? [...matching].sort(sorter) : matching;
+  const sortSelect = $("#connectionSort");
+  if (sortSelect) sortSelect.value = state.settings.connectionSort || "manual";
 
-  if (connections.length === 0) {
-    list.innerHTML = '<div class="empty-state">No saved connections.</div>';
+  if (ordered.length === 0) {
+    list.innerHTML = `<div class="empty-state">${search ? "No connections match this search." : "No saved connections."}</div>`;
     updateConnectionExportButton();
     return;
   }
 
   list.innerHTML = "";
-  for (const connection of connections) {
+  const grouped = connectionGroups().length > 0;
+  const collapsed = connectionGroupState().collapsed || {};
+  const sections = grouped
+    ? [["", ordered.filter((connection) => !connection.group)], ...connectionGroups().map((name) => [name, ordered.filter((connection) => connection.group === name)])]
+    : [["", ordered]];
+  const items = [];
+  for (const [groupName, members] of sections) {
+    if (!members.length) continue;
+    if (grouped && groupName) {
+      const header = document.createElement("button");
+      header.type = "button";
+      const isCollapsed = Boolean(collapsed[groupName]) && !search;
+      header.className = `connection-group-header ${isCollapsed ? "collapsed" : ""}`;
+      header.setAttribute("aria-expanded", String(!isCollapsed));
+      header.innerHTML = `<span data-icon="chevronDown"></span><span class="grow"></span><span class="badge"></span>`;
+      header.querySelector(".grow").textContent = groupName;
+      header.querySelector(".badge").textContent = String(members.length);
+      header.addEventListener("click", () => toggleConnectionGroup(groupName));
+      header.addEventListener("dragover", (event) => { if (state.draggedConnectionId) { event.preventDefault(); header.classList.add("drag-over"); } });
+      header.addEventListener("dragleave", () => header.classList.remove("drag-over"));
+      header.addEventListener("drop", (event) => {
+        event.preventDefault();
+        header.classList.remove("drag-over");
+        moveConnectionToGroup(state.draggedConnectionId || event.dataTransfer.getData("text/plain"), groupName);
+      });
+      list.append(header);
+      if (isCollapsed) continue;
+    }
+    items.push(...members);
+  }
+  for (const connection of items) {
     const selectedForExport = state.selectedConnectionIds.has(connection.id);
     const button = document.createElement("div");
     button.className = [
@@ -2495,6 +2596,10 @@ function renderConnections() {
             <span data-icon="check"></span>
             Select
           </button>
+          <button type="button" data-action="group">
+            <span data-icon="folder"></span>
+            Move to group…
+          </button>
           <button type="button" data-action="duplicate">
             <span data-icon="copy"></span>
             Duplicate
@@ -2516,6 +2621,9 @@ function renderConnections() {
     tagNode.textContent = tag;
     applyTagStyle(tagNode, tag, connection.tagColor);
     button.querySelector(".connection-subtitle").textContent = `${connection.user}@${connection.host}/${connection.database}`;
+    button.style.setProperty("--connection-status", connectionStatusColor(connection));
+    if (normalizeSafeMode(connection.safeMode) !== "silent") button.querySelector(".connection-name-row").insertAdjacentHTML("beforeend", `<span class="connection-safe" title="${escapeHtml(safeModeLabels[normalizeSafeMode(connection.safeMode)])}">${icons.lock}</span>`);
+    if (grouped && connection.group) button.classList.add("in-group");
     const checkbox = button.querySelector(".connection-select-checkbox");
     checkbox.checked = selectedForExport;
     checkbox.hidden = !state.connectionSelectionMode;
@@ -2588,6 +2696,7 @@ function renderConnections() {
       if (action === "settings") openConnectionDialog(connection);
       if (action === "select") toggleConnectionSelection(connection.id, true);
       if (action === "duplicate") duplicateConnection(connection);
+      if (action === "group") promptConnectionGroup(connection);
       if (action === "export") exportSingleConnection(connection);
       if (action === "delete") deleteConnection(connection);
     });
@@ -2595,6 +2704,32 @@ function renderConnections() {
   }
   installIcons();
   updateConnectionExportButton();
+  applyWorkspaceStatusColor();
+}
+
+function applyWorkspaceStatusColor() {
+  const workspace = $(".workspace");
+  const connection = activeConnection();
+  if (!workspace) return;
+  workspace.classList.toggle("has-status-color", Boolean(connection));
+  if (connection) workspace.style.setProperty("--workspace-status", connectionStatusColor(connection));
+  workspace.dataset.safeMode = connection ? normalizeSafeMode(connection.safeMode) : "";
+  renderTransactionPill();
+}
+
+function moveConnectionToGroup(id, group) {
+  const index = state.connections.findIndex((connection) => connection.id === id);
+  if (index < 0) return;
+  state.connections = state.connections.map((connection, at) => (at === index ? { ...connection, group } : connection));
+  state.draggedConnectionId = null;
+  saveConnections();
+  renderConnections();
+}
+
+function promptConnectionGroup(connection) {
+  const value = prompt(`Group for “${connection.name}” (leave empty to remove from its group):`, connection.group || "");
+  if (value === null) return;
+  moveConnectionToGroup(connection.id, value.trim());
 }
 
 function reorderConnection(sourceId, targetId) {
@@ -2603,7 +2738,8 @@ function reorderConnection(sourceId, targetId) {
   const to = state.connections.findIndex((connection) => connection.id === targetId);
   if (from < 0 || to < 0) return;
   const [moved] = state.connections.splice(from, 1);
-  state.connections.splice(to, 0, moved);
+  state.connections.splice(to, 0, { ...moved, group: state.connections.find((connection) => connection.id === targetId)?.group || "" });
+  if (state.settings.connectionSort !== "manual") showToast("Switch sorting to Manual to see the new order.");
   saveConnections();
   state.draggedConnectionId = null;
   renderConnections();
@@ -2663,17 +2799,23 @@ function renderSchema() {
       ].filter(Boolean).join(" ");
       row.type = "button";
       row.dataset.objectKey = key;
+      const objectIcon = table.type === "VIEW" ? "view" : table.type === "MATERIALIZED VIEW" ? "layers" : "table";
       row.innerHTML = `
-        <span data-icon="table"></span>
+        <span data-icon="${objectIcon}"></span>
         <span class="grow"></span>
         <span class="badge"></span>
       `;
       row.querySelector(".grow").textContent = table.name;
+      row.title = `${table.schema}.${table.name}${table.type && table.type !== "BASE TABLE" ? ` · ${table.type.toLowerCase()}` : ""}`;
       row.querySelector(".badge").textContent = pendingDelete
         ? (pendingDelete.cascade ? "drop cascade" : "drop")
         : table.type === "VIEW"
           ? "view"
-          : `${table.columns.length}`;
+          : table.type === "MATERIALIZED VIEW"
+            ? "matview"
+            : table.type === "FOREIGN TABLE"
+              ? "foreign"
+              : `${table.columns.length}`;
       const selectObject = (mode = "single") => {
         const orderedKeys = visibleSchemaTables().map((item) => tableKey(item.schema, item.name));
         state.schemaSelectionKind = "table";
@@ -2726,7 +2868,40 @@ function renderSchema() {
     tree.append(group);
   }
   renderCustomTypes(tree, search);
+  renderRoutineTree(tree, search);
   installIcons();
+}
+
+/** Functions and sequences of the selected schema; click opens the definition in a SQL tab. */
+function renderRoutineTree(tree, search) {
+  const groups = [
+    { title: "Functions", icon: "func", kind: "function", items: (state.catalog?.functions || []).filter((fn) => fn.schema === state.selectedSchema), label: (fn) => fn.name, detail: (fn) => `${fn.kind}(${fn.args || ""})${fn.result ? ` → ${fn.result}` : ""} · ${fn.language}`, badge: (fn) => fn.kind === "function" ? "" : fn.kind },
+    { title: "Sequences", icon: "hash", kind: "sequence", items: (state.catalog?.sequences || []).filter((sequence) => sequence.schema === state.selectedSchema), label: (sequence) => sequence.name, detail: (sequence) => sequence.owned_by ? `Owned by ${sequence.owned_by}` : "Sequence", badge: () => "" }
+  ];
+  for (const group of groups) {
+    const items = group.items.filter((item) => `${item.schema}.${item.name}`.toLowerCase().includes(search));
+    if (!items.length) continue;
+    const details = document.createElement("details");
+    details.className = "type-tree routine-tree";
+    const openKey = `routineTree:${group.kind}`;
+    details.open = sessionStorage.getItem(openKey) !== "closed";
+    details.addEventListener("toggle", () => sessionStorage.setItem(openKey, details.open ? "open" : "closed"));
+    const summary = document.createElement("summary");
+    summary.textContent = `${group.title} (${items.length})`;
+    details.append(summary);
+    for (const item of items) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "schema-row routine-row";
+      button.title = `${item.schema}.${item.name} · ${group.detail(item)}\nClick to open the definition`;
+      button.innerHTML = `<span data-icon="${group.icon}"></span><span class="grow"></span><span class="badge"></span>`;
+      button.querySelector(".grow").textContent = group.label(item);
+      button.querySelector(".badge").textContent = group.badge(item);
+      button.addEventListener("click", (event) => openObjectDefinition(group.kind, item.oid, `${item.schema}.${item.name}`, !(event.altKey)));
+      details.append(button);
+    }
+    tree.append(details);
+  }
 }
 
 function renderSchemaSelect() {
@@ -2840,15 +3015,41 @@ function renderCustomTypes(tree, search) {
   tree.append(details);
 }
 
+const historySearchOptions = { matchCase: false, wholeWord: false, regex: false };
+
+function historyMatcher(query) {
+  if (!query) return () => true;
+  const flags = historySearchOptions.matchCase ? "u" : "iu";
+  let source = historySearchOptions.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (historySearchOptions.wholeWord) source = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
+  try {
+    const pattern = new RegExp(source, flags);
+    return (text) => pattern.test(text);
+  } catch {
+    return null;
+  }
+}
+
 function renderHistory() {
-  $("#historyCount").textContent = `${state.history.length} statement${state.history.length === 1 ? "" : "s"}`;
   const list = $("#historyList");
+  const query = $("#historySearch")?.value || "";
+  const status = $("#historyStatusFilter")?.value || "";
+  const matcher = historyMatcher(query);
+  $("#historySearch")?.classList.toggle("invalid", !matcher);
+  const items = matcher ? state.history.filter((item) => (!status || (item.status || "ok") === status) && matcher(`${item.sql || item.label || ""}\n${item.connection || ""}\n${item.database || ""}`)) : [];
+  $("#historyCount").textContent = items.length === state.history.length
+    ? `${state.history.length} statement${state.history.length === 1 ? "" : "s"}`
+    : `${items.length} of ${state.history.length} statements`;
   if (state.history.length === 0) {
     list.innerHTML = '<div class="empty-state">No query history.</div>';
     return;
   }
+  if (!items.length) {
+    list.innerHTML = `<div class="empty-state">${matcher ? "No history matches this search." : "Invalid regular expression."}</div>`;
+    return;
+  }
   list.innerHTML = "";
-  for (const item of state.history) {
+  for (const item of items.slice(0, 400)) {
     const isDirectSql = !item.type && Boolean(item.sql);
     const row = document.createElement("div");
     row.className = "history-item";
@@ -2862,7 +3063,14 @@ function renderHistory() {
     `;
     const label = isDirectSql ? item.sql : item.label || item.sql || "";
     row.querySelector("strong").textContent = label.replace(/\s+/g, " ").slice(0, 92);
-    row.querySelector(".grow span").textContent = `${item.connection || "Unknown"} - ${new Date(item.createdAt).toLocaleString()}`;
+    const facts = [item.connection || "Unknown", new Date(item.createdAt).toLocaleString()];
+    if (item.elapsedMs != null) facts.push(formatDuration(item.elapsedMs));
+    if (item.rowCount != null) facts.push(`${item.rowCount} rows`);
+    row.querySelector(".grow span").textContent = facts.join(" · ");
+    if (item.status === "error") {
+      row.classList.add("failed");
+      row.title = item.error || "Failed";
+    }
     const actions = row.querySelector(".history-actions");
     if (isDirectSql) {
       const favoriteButton = document.createElement("button");
@@ -2914,7 +3122,7 @@ function renderFavorites() {
   if (!list) return;
   const search = ($("#favoriteSearch")?.value || "").trim().toLowerCase();
   const items = state.favorites.filter((item) => {
-    return `${item.title || ""} ${item.sql || ""} ${item.connectionName || ""} ${item.database || ""}`.toLowerCase().includes(search);
+    return `${item.title || ""} ${item.sql || ""} ${item.connectionName || ""} ${item.database || ""} ${item.folder || ""} ${item.keywords || ""}`.toLowerCase().includes(search);
   });
   if (items.length === 0) {
     list.innerHTML = `<div class="empty-state">${search ? 'No favorites match this search.' : 'Save a query with Cmd/Ctrl+S to find it here.'}</div>`;
@@ -3024,6 +3232,15 @@ function renderFavoriteItem(parent, item) {
       titleNode.textContent = item.title || item.sql.replace(/\s+/g, " ").slice(0, 80);
     }
     row.querySelector(".grow span").textContent = item.sql.replace(/\s+/g, " ").slice(0, 120);
+    if (item.folder || item.keywords) {
+      const meta = document.createElement("span");
+      meta.className = "favorite-meta";
+      if (item.folder) { const folder = document.createElement("span"); folder.className = "favorite-folder-chip"; folder.textContent = item.folder; meta.append(folder); }
+      for (const keyword of String(item.keywords || "").split(/[,\s]+/).filter(Boolean).slice(0, 4)) {
+        const chip = document.createElement("span"); chip.className = "favorite-keyword"; chip.textContent = `#${keyword}`; meta.append(chip);
+      }
+      row.querySelector(".grow").append(meta);
+    }
     row.addEventListener("click", async () => {
       if (state.renamingFavoriteId === item.id) return;
       await openFavoriteSql(item);
@@ -3061,7 +3278,7 @@ async function openFavoriteSql(item) {
 
 function openFavoriteMenu(id, anchor) {
   const rect = anchor.getBoundingClientRect();
-  const menuHeight = 122;
+  const menuHeight = 160;
   state.openFavoriteMenuId = state.openFavoriteMenuId === id ? null : id;
   state.favoriteMenuPosition = {
     top: Math.min(rect.bottom + 6, window.innerHeight - menuHeight - 8),
@@ -3086,7 +3303,11 @@ function renderFavoriteMenu() {
   menu.dataset.favoriteId = favorite.id;
 }
 
-function pushHistory(sql) {
+function historyLimit() {
+  return Math.min(Math.max(Number(state.settings.historyLimit) || 500, 50), 5000);
+}
+
+function pushHistory(sql, outcome = {}) {
   const trimmed = sql.trim();
   if (!trimmed) return;
   const connection = activeConnection();
@@ -3099,10 +3320,14 @@ function pushHistory(sql) {
       database: connection?.database || "",
       tag: normalizeTag(connection?.tag),
       tagColor: tagColor(connection?.tag, connection?.tagColor),
-      createdAt: Date.now()
+      createdAt: Date.now(),
+      status: outcome.status || "ok",
+      elapsedMs: outcome.elapsedMs ?? null,
+      rowCount: outcome.rowCount ?? null,
+      error: outcome.error || ""
     },
     ...state.history.filter((item) => item.sql !== trimmed)
-  ].slice(0, 100);
+  ].slice(0, historyLimit());
   save(storageKeys.history, state.history);
   renderHistory();
 }
@@ -3123,7 +3348,7 @@ function addHistoryEntry(type, label, meta = {}) {
       ...meta
     },
     ...state.history.filter((item) => item.label !== label || item.type !== type)
-  ].slice(0, 100);
+  ].slice(0, historyLimit());
   save(storageKeys.history, state.history);
   renderHistory();
 }
@@ -3140,6 +3365,110 @@ function setWorkspaceMode(mode) {
   const hasResultsPane = mode === "sql" || mode === "data";
   $("#workspaceResizer").hidden = !hasResultsPane;
   $(".results-pane").hidden = !hasResultsPane;
+  if (mode !== "tool") {
+    $("#toolPane").hidden = true;
+    $$(".tool-segmented button").forEach((button) => button.classList.remove("active"));
+    for (const panel of Object.values(toolPanels)) panel.instance?.pause?.();
+    activeTool = null;
+  }
+}
+
+const toolPanels = {
+  diagram: { title: "ER Diagram", create: (root, ctx) => createDiagramPanel(root, ctx) },
+  processes: { title: "Processes", create: async (root, ctx) => (await import("./admin-panels")).createProcessPanel(root, ctx) },
+  roles: { title: "Users & Roles", create: async (root, ctx) => (await import("./admin-panels")).createRolesPanel(root, ctx) }
+};
+let activeTool = null;
+
+function featureContext() {
+  return {
+    api: async (path, payload = {}) => (await api(path, { config: connectionConfig(), ...payload })).data,
+    connected: () => Boolean(activeConnection()),
+    connectionKey: () => {
+      const connection = activeConnection();
+      return connection ? `${connection.id}:${connection.database}` : "";
+    },
+    connectionName: () => activeConnection()?.name || "",
+    catalog: () => state.catalog || { tables: {} },
+    schemas: () => state.schemas.map((schema) => schema.name),
+    selectedSchema: () => state.selectedSchema || null,
+    openTable: (schema, table) => { void openTable(schema, table); },
+    openSql: (sql, title) => { createSqlTab(sql, title || null); },
+    applySql: (request) => applyReviewedSql(request),
+    confirm: (request) => confirmDialog({ title: request.title, message: request.message, confirmLabel: request.confirmLabel, danger: request.danger }),
+    toast: (message, type = "ok") => showToast(message, type),
+    icon: (name) => icons[name] || ""
+  };
+}
+
+/** Review → safe mode → atomic execution, shared by the admin panels and structure saves. */
+async function applyReviewedSql(request) {
+  const connection = activeConnection();
+  if (!connection) throw new Error("Connect first.");
+  const allowed = await guardStatements(connection, request.statements, {
+    alwaysReview: true,
+    title: request.title,
+    subtitle: request.subtitle,
+    destructive: request.destructive,
+    confirmLabel: request.confirmLabel || "Apply",
+    footnote: request.statements.length > 1 ? "Runs in one transaction: if any statement fails, nothing is changed." : ""
+  });
+  if (!allowed) return false;
+  setBusy(request.busyLabel || "Applying changes…");
+  try {
+    await api("/api/execute", { config: connectionConfig(connection), statements: request.statements, atomic: true });
+    addHistoryEntry("change", request.title, { sql: request.statements.join(";\n") + ";" });
+    setReady("Changes applied");
+    return true;
+  } catch (error) {
+    setReady("Changes failed");
+    const index = Number.isInteger(error.statementIndex) ? error.statementIndex : null;
+    const prefix = index !== null && request.statements.length > 1 ? `Statement ${index + 1}: ` : "";
+    const detail = [error.detail && `Detail: ${error.detail}`, error.hint && `Hint: ${error.hint}`].filter(Boolean).join("\n");
+    throw Object.assign(new Error(`${prefix}${error.message}${error.rolledBack ? " Nothing was changed." : ""}${detail ? `\n${detail}` : ""}`), { statementIndex: index, detail: error.detail });
+  }
+}
+
+async function showToolMode(tool) {
+  const config = toolPanels[tool];
+  if (!config) return;
+  if (!canLeaveStructure()) return;
+  setWorkspaceMode("tool");
+  activeTool = tool;
+  $("#sqlModeButton").classList.remove("active");
+  $("#dataModeButton").classList.remove("active");
+  $("#structureModeButton").classList.remove("active");
+  $$(".tool-segmented button").forEach((button) => button.classList.toggle("active", button.dataset.tool === tool));
+  $("#editorPane").hidden = true;
+  $("#dataPane").hidden = true;
+  $("#structurePane").hidden = true;
+  const pane = $("#toolPane");
+  pane.hidden = false;
+  $("#workspaceTitle").textContent = config.title;
+  for (const [name, panel] of Object.entries(toolPanels)) {
+    if (panel.root) panel.root.hidden = name !== tool;
+    if (name !== tool) panel.instance?.pause?.();
+  }
+  if (!config.root) {
+    config.root = document.createElement("div");
+    config.root.className = "tool-panel-root";
+    pane.append(config.root);
+    try {
+      config.instance = await config.create(config.root, featureContext());
+    } catch (error) {
+      config.root.remove();
+      config.root = null;
+      showToast(error.message, "error");
+      return;
+    }
+  }
+  if (activeTool === tool) await config.instance?.refresh();
+  updateDataRefreshButton();
+}
+
+/** Tells open tool panels that the connection, database or catalog changed. */
+function refreshToolPanels() {
+  if (activeTool && workspaceMode() === "tool") void toolPanels[activeTool].instance?.refresh();
 }
 
 function showSqlMode() {
@@ -3239,7 +3568,21 @@ function openConnectionDialog(connection = null) {
   $("#connDatabase").value = connection?.database || "postgres";
   $("#connUser").value = connection?.user || "postgres";
   $("#connPassword").value = connection?.password || "";
-  $("#connSsl").checked = Boolean(connection?.ssl);
+  $("#connSslMode").value = connectionSslMode(connection);
+  $("#connSslCaPath").value = connection?.sslCaPath || "";
+  $("#connSslCertPath").value = connection?.sslCertPath || "";
+  $("#connSslKeyPath").value = connection?.sslKeyPath || "";
+  $("#connInitSql").value = connection?.initSql || "";
+  $("#connAdvanced").open = Boolean(connection?.sslCaPath || connection?.sslCertPath || connection?.sslKeyPath || connection?.initSql);
+  $("#connGroup").value = connection?.group || "";
+  $("#connSafeMode").value = normalizeSafeMode(connection?.safeMode);
+  $("#connStatusColorSame").checked = !connection?.statusColor;
+  $("#connStatusColor").value = connection?.statusColor || tagColor(connection?.tag, connection?.tagColor);
+  $("#connStatusColor").disabled = !connection?.statusColor;
+  $("#connectionDiagnostics").hidden = true;
+  $("#connectionDiagnostics").replaceChildren();
+  renderConnectionGroupOptions();
+  updateSafeModeHint();
   $("#connUrl").value = "";
   $("#sshEnabled").checked = Boolean(connection?.ssh?.enabled);
   $("#sshHost").value = connection?.ssh?.host || "";
@@ -3266,7 +3609,15 @@ function readConnectionForm() {
     database: $("#connDatabase").value.trim(),
     user: $("#connUser").value.trim(),
     password: $("#connPassword").value,
-    ssl: $("#connSsl").checked,
+    ssl: $("#connSslMode").value !== "disable",
+    sslMode: $("#connSslMode").value,
+    sslCaPath: $("#connSslCaPath").value.trim(),
+    sslCertPath: $("#connSslCertPath").value.trim(),
+    sslKeyPath: $("#connSslKeyPath").value.trim(),
+    initSql: $("#connInitSql").value.trim(),
+    group: $("#connGroup").value.trim(),
+    safeMode: normalizeSafeMode($("#connSafeMode").value),
+    statusColor: $("#connStatusColorSame").checked ? "" : $("#connStatusColor").value,
     ssh: {
       enabled: $("#sshEnabled").checked,
       host: $("#sshHost").value.trim(),
@@ -3278,6 +3629,101 @@ function readConnectionForm() {
       passphrase: $("#sshPassphrase").value
     }
   };
+}
+
+const safeModeHints = {
+  "silent": "Statements run without extra confirmation. Unbounded UPDATE/DELETE still warn.",
+  "warn-write": "Writes and schema changes show a review first. Reads run immediately.",
+  "warn-all": "Every query shows a review before it runs.",
+  "confirm-write": "Writes and schema changes need the database password (or connection name) before they run.",
+  "confirm-all": "Every query needs the database password (or connection name) before it runs."
+};
+
+function updateSafeModeHint() {
+  const policy = normalizeSafeMode($("#connSafeMode").value);
+  $("#safeModeHint").textContent = safeModeHints[policy];
+  $("#safeModeHint").className = `field-hint ${policy.startsWith("confirm") ? "strong" : ""}`;
+}
+
+/** Lowering a re-authentication policy needs the same re-authentication. */
+async function allowSafeModeChange(existing, nextPolicy) {
+  const current = normalizeSafeMode(existing.safeMode);
+  if (!current.startsWith("confirm") || safeModeRank[nextPolicy] >= safeModeRank[current]) return true;
+  return reviewDialog({
+    title: "Lower safe mode?",
+    subtitle: `${safeModeLabels[current]} → ${safeModeLabels[nextPolicy]}`,
+    connection: connectionReviewInfo(existing),
+    statements: [],
+    reasons: ["This connection asks for re-authentication. Confirm it is you before relaxing that."],
+    level: "confirm",
+    confirmLabel: "Lower safe mode",
+    ...reauthOptions(existing)
+  });
+}
+
+function connectionGroups() {
+  return [...new Set(state.connections.map((connection) => connection.group).filter(Boolean))].sort((a, b) => a.localeCompare(b));
+}
+
+function renderConnectionGroupOptions() {
+  $("#connectionGroupOptions").replaceChildren(...connectionGroups().map((group) => Object.assign(document.createElement("option"), { value: group })));
+}
+
+async function runConnectionDiagnostics() {
+  const button = $("#testConnectionButton");
+  const list = $("#connectionDiagnostics");
+  const status = $("#connectionFormStatus");
+  button.disabled = true;
+  setConnectionTestButton("Testing…");
+  status.textContent = "";
+  status.className = "";
+  list.hidden = false;
+  list.replaceChildren(diagnoseStep({ label: "Connecting", status: "running", detail: "" }));
+  try {
+    const { data } = await api("/api/diagnose-connection", { config: connectionConfig(readConnectionForm()) }, { timeoutMs: connectionTimeoutMs + 5000, timeoutMessage: "The connection test timed out." });
+    list.replaceChildren(...data.steps.map(diagnoseStep));
+    if (data.success) {
+      const server = data.server || {};
+      status.textContent = `Connected as ${server.user} · ${server.server_version ? `PostgreSQL ${server.server_version}` : ""}${server.tls ? ` · ${server.tls}` : " · no TLS"} · ${server.latencyMs ?? "?"} ms`;
+      status.className = "status-ok";
+      setConnectionTestButton("Connected", "success");
+    } else {
+      status.textContent = data.error || "Connection failed.";
+      status.className = "status-error";
+      setConnectionTestButton("Failed", "error");
+    }
+  } catch (error) {
+    list.replaceChildren(diagnoseStep({ label: "Connecting", status: "error", detail: error.message }));
+    status.textContent = error.message;
+    status.className = "status-error";
+    setConnectionTestButton("Failed", "error");
+  } finally {
+    button.disabled = false;
+    setTimeout(() => setConnectionTestButton(), 2600);
+  }
+}
+
+function diagnoseStep(step) {
+  const item = document.createElement("li");
+  item.className = `diagnose-step ${step.status}`;
+  const mark = document.createElement("span");
+  mark.className = "diagnose-mark";
+  mark.setAttribute("aria-hidden", "true");
+  mark.innerHTML = step.status === "ok" ? icons.check : step.status === "error" ? icons.x : step.status === "skipped" ? icons.minus : "";
+  const label = document.createElement("strong");
+  label.textContent = step.label;
+  const detail = document.createElement("span");
+  detail.className = "diagnose-detail";
+  detail.textContent = step.detail || (step.status === "skipped" ? "Skipped" : "");
+  item.append(mark, label, detail);
+  if (step.ms != null) {
+    const time = document.createElement("span");
+    time.className = "diagnose-time";
+    time.textContent = `${step.ms} ms`;
+    item.append(time);
+  }
+  item.setAttribute("aria-label", `${step.label}: ${step.status}${step.detail ? `, ${step.detail}` : ""}`);
+  return item;
 }
 
 function saveConnections() {
@@ -3427,6 +3873,14 @@ function importedConnectionFromRaw(raw) {
     user: String(raw.user || "postgres").trim(),
     password: String(raw.password || ""),
     ssl: Boolean(raw.ssl),
+    sslMode: sslModeValues.includes(raw.sslMode) ? raw.sslMode : (raw.ssl ? "require" : "disable"),
+    sslCaPath: String(raw.sslCaPath || "").trim(),
+    sslCertPath: String(raw.sslCertPath || "").trim(),
+    sslKeyPath: String(raw.sslKeyPath || "").trim(),
+    initSql: String(raw.initSql || ""),
+    group: String(raw.group || "").trim(),
+    safeMode: normalizeSafeMode(raw.safeMode),
+    statusColor: normalizeHexColor(raw.statusColor) || "",
     ssh: {
       enabled: Boolean(ssh.enabled),
       host: String(ssh.host || "").trim(),
@@ -3545,10 +3999,19 @@ function importConnectionUrl() {
     $("#connDatabase").value = decodeURIComponent(url.pathname.replace(/^\//, "")) || "postgres";
     $("#connUser").value = decodeURIComponent(url.username || "");
     $("#connPassword").value = decodeURIComponent(url.password || "");
+    const sslMode = url.searchParams.get("sslmode");
+    if (sslMode) {
+      if (!sslModeValues.includes(sslMode)) throw new Error(`Unknown sslmode “${sslMode}”. Use one of: ${sslModeValues.join(", ")}.`);
+      $("#connSslMode").value = sslMode;
+    } else if (url.searchParams.get("ssl") === "true") $("#connSslMode").value = "require";
+    for (const [param, field] of [["sslrootcert", "#connSslCaPath"], ["sslcert", "#connSslCertPath"], ["sslkey", "#connSslKeyPath"]]) {
+      if (url.searchParams.get(param)) { $(field).value = url.searchParams.get(param); $("#connAdvanced").open = true; }
+    }
+    if (url.searchParams.get("application_name") && !$("#connName").value.trim()) $("#connName").value = url.searchParams.get("application_name");
     if (!$("#connName").value.trim()) {
       $("#connName").value = `${url.hostname}/${$("#connDatabase").value}`;
     }
-    showToast("Connection URL imported.");
+    showToast(`Imported ${$("#connUser").value || "user"}@${url.hostname}:${url.port || 5432}/${$("#connDatabase").value} · sslmode ${$("#connSslMode").value}.`);
   } catch (error) {
     showToast(error.message, "error");
   }
@@ -3565,6 +4028,7 @@ async function connect(id) {
   const connection = activeConnection();
   if (!connection) return;
   if (tab.schemas?.length) {
+    refreshToolPanels();
     showToast(`Switched to ${connection.name}.`);
     return;
   }
@@ -3583,6 +4047,8 @@ async function connect(id) {
     );
     if (state.connectionLoadToken !== token || state.activeConnectionId !== id) return;
     tab.status = `${test.data.user}@${test.data.database}`;
+    state.connections = state.connections.map((item) => (item.id === id ? { ...item, lastConnectedAt: Date.now() } : item));
+    saveConnections();
     $("#connectionState").textContent = tab.status;
     await refreshSchema({
       timeoutMs: remainingDeadlineMs(deadline),
@@ -3790,6 +4256,7 @@ async function refreshSchema(options = {}) {
     }
     renderSchema();
     renderConnectionTabs();
+    refreshToolPanels();
     setReady(`Loaded ${state.schemas.reduce((sum, schema) => sum + schema.tables.length, 0)} objects`);
   } catch (error) {
     if (!isCurrent() || (options.connectionToken && state.connectionLoadToken !== options.connectionToken)) return;
@@ -3812,11 +4279,13 @@ async function openTable(schema, table, offset = 0, options = {}) {
   const database = connection.database;
   const token = uid();
   const previousResult = tab.result;
-  const requestedSort = options.sort ?? tab.sort;
+  const requestedSorts = options.sorts ?? (options.sort !== undefined ? (options.sort ? [options.sort] : []) : tab.sorts ?? (tab.sort ? [tab.sort] : []));
+  const requestedSort = requestedSorts[0] || null;
   const filters = cloneFilters(activeQueryFiltersForTab(tab));
   const filterJoin = activeQueryFilterJoinForTab(tab);
   tab.loadToken = token;
   tab.sort = requestedSort;
+  tab.sorts = requestedSorts;
   tab.loading = true;
   tab.loadingAction = options.loadingAction;
   tab.error = null;
@@ -3840,7 +4309,7 @@ async function openTable(schema, table, offset = 0, options = {}) {
   if (previousResult?.fields?.length) renderDataGrid(previousResult, true);
   else setGridLoading(schema, table);
   if (options.loadingAction === "sort") {
-    addHistoryEntry("sort", `${schema}.${table} order by ${requestedSort.column} ${requestedSort.direction}`, {
+    addHistoryEntry("sort", `${schema}.${table} order by ${requestedSorts.map((item) => `${item.column} ${item.direction}`).join(", ") || "default"}`, {
       sql: tableQueryPreview(schema, table, offset, tab)
     });
   } else {
@@ -3853,10 +4322,10 @@ async function openTable(schema, table, offset = 0, options = {}) {
   try {
     const response = await api("/api/table-data", {
       config: connectionConfig(connection), schema, table, limit: pageSize, offset,
-      filters, filterJoin, sort: requestedSort, primaryKey: tab.tableInfo?.primaryKey || []
+      filters, filterJoin, sort: requestedSort, sorts: requestedSorts, primaryKey: tab.tableInfo?.primaryKey || []
     });
     if (!stillValid()) return;
-    tab.result = { ...response.data, sort: requestedSort, appliedFilters: filters, appliedFilterJoin: filterJoin };
+    tab.result = { ...response.data, sort: requestedSort, sorts: requestedSorts, appliedFilters: filters, appliedFilterJoin: filterJoin };
     tab.tableInfo = owner.catalog?.tables?.[tableKey(schema, table)] || tab.tableInfo;
     tab.pendingEdits = [];
     tab.selectedRowIndex = null;
@@ -3878,6 +4347,7 @@ async function openTable(schema, table, offset = 0, options = {}) {
     tab.loading = false;
     tab.error = error.message;
     tab.sort = previousResult?.sort || null;
+    tab.sorts = previousResult?.sorts || (tab.sort ? [tab.sort] : []);
     tab.appliedFilters = previousResult?.appliedFilters || [];
     tab.appliedFilterJoin = previousResult?.appliedFilterJoin || "and";
     tab.filterDirty = true;
@@ -3966,19 +4436,21 @@ async function loadTablePage(direction) {
   await openTable(state.currentTable.schema, state.currentTable.table, nextOffset, { force: true });
 }
 
-async function toggleSort(column) {
+/** Click: sort by this column (desc → asc → off). Shift+click: add it as the next sort key, or cycle it in place. */
+async function toggleSort(column, additive = false) {
   if (!state.currentTable) return;
   const tab = activeTableTab();
   if (!tab || (tab.loading && tab.loadingAction !== "sort")) return;
-  const current = tab.sort;
-  const sort = {
-    column,
-    direction: current?.column === column && current.direction === "desc" ? "asc" : "desc"
-  };
+  const sorts = tab.sorts ?? (tab.sort ? [tab.sort] : []);
+  const existing = sorts.find((item) => item.column === column);
+  const next = !existing ? { column, direction: "desc" } : existing.direction === "desc" ? { column, direction: "asc" } : null;
+  const sortsNext = additive
+    ? (existing ? sorts.flatMap((item) => (item.column === column ? (next ? [next] : []) : [item])) : [...sorts, next])
+    : (next ? [next] : []);
   await openTable(tab.schema, tab.table, 0, {
     force: true,
     loadingAction: "sort",
-    sort,
+    sorts: sortsNext.slice(0, 8),
     skipHistory: true
   });
 }
@@ -4107,12 +4579,14 @@ function renderDataGrid(result, editable = false) {
   $("#tableTitle").textContent = result?.schema ? `${result.schema}.${result.table}` : "No table selected";
   const rowStart = result?.rows?.length ? result.offset + 1 : result?.offset || 0;
   const rowEnd = result ? result.offset + (result.rows?.length || 0) : 0;
-  const loadingSort = tab?.loading && tab.loadingAction === "sort" ? tab.sort : null;
+  const loadingSort = tab?.loading && tab.loadingAction === "sort" ? (tab.sort || { column: "" }) : null;
   $("#tableSubtitle").textContent = loadingSort
-    ? `sorting by ${loadingSort.column}...`
+    ? `sorting by ${(tab.sorts || [loadingSort]).map((item) => item.column).join(", ") || "default order"}…`
     : result?.primaryKey?.length
       ? `primary key: ${result.primaryKey.join(", ")}`
-      : "read-only grid";
+      : result && canInsertRows(result)
+        ? "no primary key · rows can be added, not edited"
+        : "read-only grid";
   const totalText = result && Number.isFinite(Number(result.totalRows))
     ? ` / ${formatRowNumber(result.totalRows)}`
     : "";
@@ -4120,6 +4594,8 @@ function renderDataGrid(result, editable = false) {
     ? `Rows ${formatRowNumber(rowStart)}-${formatRowNumber(rowEnd)}${totalText}`
     : "Rows 0-0";
   $("#dataElapsed").textContent = result?.elapsedMs ? formatDuration(result.elapsedMs) : "No query";
+  $("#filterSqlPreview").hidden = !result?.displaySql;
+  $("#filterSqlPreviewText").textContent = result?.displaySql || "";
   $("#prevPageButton").disabled = !result || result.offset <= 0;
   $("#nextPageButton").disabled = !result?.hasMore;
 
@@ -4135,15 +4611,21 @@ function renderDataGrid(result, editable = false) {
     const sortButton = document.createElement("button");
     sortButton.type = "button";
     sortButton.className = "column-sort-button";
-    const sort = loadingSort || result.sort;
-    const direction = sort?.column === field.name ? sort.direction : "";
-    const activeSort = result.sort?.column === field.name ? result.sort.direction : "";
-    if (activeSort) th.setAttribute("aria-sort", activeSort === "desc" ? "descending" : "ascending");
-    sortButton.textContent = `${field.name}${direction ? ` ${direction === "desc" ? "↓" : "↑"}` : ""}`;
-    sortButton.title = field.name;
+    const sorts = (loadingSort ? tab.sorts : result.sorts) || (result.sort ? [result.sort] : []);
+    const sortIndex = sorts.findIndex((item) => item.column === field.name);
+    const direction = sortIndex >= 0 ? sorts[sortIndex].direction : "";
+    if (sortIndex === 0) th.setAttribute("aria-sort", direction === "desc" ? "descending" : "ascending");
+    sortButton.textContent = field.name;
+    if (direction) {
+      const mark = document.createElement("span");
+      mark.className = "sort-mark";
+      mark.textContent = `${direction === "desc" ? "↓" : "↑"}${sorts.length > 1 ? sortIndex + 1 : ""}`;
+      sortButton.append(mark);
+    }
+    sortButton.title = `${field.name}${direction ? ` · sorted ${direction === "desc" ? "descending" : "ascending"}${sorts.length > 1 ? ` (key ${sortIndex + 1} of ${sorts.length})` : ""}` : ""}\nClick to sort · Shift+click to add a sort key`;
     sortButton.disabled = Boolean(tab?.loading && !loadingSort);
-    sortButton.classList.toggle("sorting", loadingSort?.column === field.name);
-    sortButton.addEventListener("click", () => toggleSort(field.name));
+    sortButton.classList.toggle("sorting", Boolean(loadingSort) && sortIndex >= 0);
+    sortButton.addEventListener("click", (event) => toggleSort(field.name, event.shiftKey));
     th.append(sortButton);
   });
 
@@ -4224,13 +4706,22 @@ function renderDataGrid(result, editable = false) {
   updateApplySelectedState();
 }
 
+/** Rows can be inserted into any table or simple view, even without a primary key; not into materialized views. */
+function canInsertRows(table = state.currentTable) {
+  if (!table) return false;
+  const relkind = state.catalog?.tables?.[`${table.schema}.${table.table}`]?.relkind;
+  return relkind !== "m";
+}
+
 function updateApplySelectedState() {
   const count = state.pendingEdits.length + state.pendingObjectDeletes.length;
   $("#applySelectedButton").disabled = count === 0 || state.mutationBusy;
   $("#commitButton").disabled = count === 0 || state.mutationBusy;
   $("#pendingStatus").textContent = count ? `${count} pending change${count === 1 ? "" : "s"}` : "No pending changes";
   $("#discardEditsButton").disabled = count === 0 || state.mutationBusy;
-  $("#addRowButton").disabled = !state.currentTable?.primaryKey?.length || state.mutationBusy || Boolean(activeTableTab()?.loading);
+  $("#addRowButton").disabled = !canInsertRows() || state.mutationBusy || Boolean(activeTableTab()?.loading);
+  $("#previewEditsButton").disabled = count === 0 || state.mutationBusy;
+  $("#undoEditButton").disabled = !state.pendingEdits.length || state.mutationBusy;
   $("#deleteRowsButton").disabled = !state.currentTable?.primaryKey?.length || !activeDataSelection().length || state.mutationBusy;
   $("#inspectRowButton").disabled = !activeDataSelection().length;
 }
@@ -4801,20 +5292,37 @@ function renderFilters() {
     });
 
     const column = document.createElement("select");
+    column.setAttribute("aria-label", "Filter column");
     column.innerHTML = [
       '<option value="">Column</option>',
+      '<option value="__any__">Any column</option>',
+      '<option value="__sql__">Raw SQL condition</option>',
+      '<option disabled>──────────</option>',
       ...columns.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
     ].join("");
     column.value = filter.column || "";
+
+    const operator = document.createElement("select");
+    operator.setAttribute("aria-label", "Filter operator");
+    const syncOperators = () => {
+      const options = filter.column === "__any__"
+        ? filterOperators.filter(([, value]) => value === "CONTAINS_CI" || value === "NOT_CONTAINS_CI")
+        : filterOperators;
+      operator.innerHTML = options.map(([label, value]) => `<option value="${value}">${label}</option>`).join("");
+      if (!options.some(([, value]) => value === filter.operator)) filter.operator = options[0][1];
+      operator.value = filter.operator || "=";
+      operator.hidden = filter.column === "__sql__";
+      row.classList.toggle("raw-sql-filter", filter.column === "__sql__");
+      value.placeholder = filter.column === "__sql__" ? "status = 'paid' AND total > 100" : filter.column === "__any__" ? "Text in any column" : "Value";
+      value.spellcheck = false;
+    };
     column.addEventListener("change", () => {
       filter.column = column.value;
+      syncOperators();
+      syncSecondValue();
       markFilterDraftChanged();
       saveActiveTabState();
     });
-
-    const operator = document.createElement("select");
-    operator.innerHTML = filterOperators.map(([label, value]) => `<option value="${value}">${label}</option>`).join("");
-    operator.value = filter.operator || "=";
 
     const value = document.createElement("input");
     value.placeholder = "Value";
@@ -4835,7 +5343,7 @@ function renderFilters() {
     });
 
     const syncSecondValue = () => {
-      const needsSecondValue = filterNeedsSecondValue(filter.operator);
+      const needsSecondValue = filter.column !== "__sql__" && filterNeedsSecondValue(filter.operator);
       row.classList.toggle("has-second-value", needsSecondValue);
       value.placeholder = needsSecondValue ? "Value 1" : "Value";
       value2.hidden = !needsSecondValue;
@@ -4862,6 +5370,7 @@ function renderFilters() {
     remove.addEventListener("click", () => removeFilterAt(index));
 
     row.append(enabled, column, operator, value, value2, remove);
+    syncOperators();
     syncSecondValue();
     list.append(row);
   });
@@ -5463,12 +5972,151 @@ async function exportSelectedTablesData() {
   }
 }
 
+const importState = { content: "", statements: [], running: false, cancelled: false, queryId: null };
+const importBatchSize = 200;
+
 function openImportDialog() {
   $("#importStatus").textContent = state.currentTable
     ? `Current table: ${state.currentTable.schema}.${state.currentTable.table}`
     : "CSV/JSON needs an open table.";
   $("#importFile").value = "";
+  Object.assign(importState, { content: "", statements: [], running: false, cancelled: false, queryId: null });
+  $("#importSqlOptions").hidden = true;
+  $("#importProgress").hidden = true;
+  $("#importErrors").hidden = true;
+  $("#importErrors").replaceChildren();
+  $("#openImportInEditorButton").hidden = true;
+  $("#cancelImportButton").hidden = true;
+  $("#runImportButton").disabled = false;
   $("#importDialog").showModal();
+}
+
+/** Reads the chosen SQL file and shows its size, statement count and first 100k characters before anything runs. */
+async function previewImportFile() {
+  const file = $("#importFile").files?.[0];
+  const isSql = $("#importType").value === "sql";
+  $("#importSqlOptions").hidden = !(file && isSql);
+  $("#openImportInEditorButton").hidden = !(file && isSql);
+  $("#importErrors").hidden = true;
+  $("#importProgress").hidden = true;
+  if (!file || !isSql) { importState.content = ""; importState.statements = []; return; }
+  $("#importStatus").textContent = "Reading file…";
+  const content = await file.text();
+  const ranges = statementRanges(content).filter((range) => range.hasCode);
+  importState.content = content;
+  importState.statements = ranges.map((range) => range.text);
+  const managesTransactions = ranges.some((range) => /^(BEGIN|START|COMMIT|END|ROLLBACK|ABORT)\b/i.test(range.text.replace(/^(\s|--[^\n]*\n|\/\*[\s\S]*?\*\/)+/, "")));
+  $("#importAtomic").checked = !managesTransactions;
+  $("#importAtomic").disabled = managesTransactions;
+  $("#importAtomicLabel").title = managesTransactions ? "This file has its own BEGIN/COMMIT statements." : "";
+  $("#importPreviewMeta").textContent = `${file.name} · ${formatBytes(file.size)} · ${importState.statements.length.toLocaleString()} statement${importState.statements.length === 1 ? "" : "s"}${managesTransactions ? " · manages its own transactions" : ""}`;
+  $("#importPreview").textContent = content.length > 100000 ? `${content.slice(0, 100000)}\n\n… ${(content.length - 100000).toLocaleString()} more characters not shown` : content;
+  $("#importStatus").textContent = importState.statements.length ? "Review the file, then import." : "No SQL statements found in this file.";
+  $("#runImportButton").disabled = !importState.statements.length;
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function renderImportErrors(errors, total) {
+  const list = $("#importErrors");
+  list.hidden = !errors.length;
+  list.replaceChildren(...errors.slice(0, 10).map((error) => {
+    const item = document.createElement("li");
+    const head = document.createElement("strong");
+    head.textContent = `Statement ${(error.statementIndex + 1).toLocaleString()}`;
+    const message = document.createElement("span");
+    message.textContent = error.message;
+    const sql = document.createElement("code");
+    sql.textContent = (importState.statements[error.statementIndex] || "").replace(/\s+/g, " ").slice(0, 160);
+    item.append(head, message, sql);
+    return item;
+  }));
+  if (total > 10) {
+    const more = document.createElement("li");
+    more.className = "more";
+    more.textContent = `…and ${(total - 10).toLocaleString()} more failed statements.`;
+    list.append(more);
+  }
+}
+
+async function runSqlImport() {
+  const connection = activeConnection();
+  const owner = activeConnectionTab();
+  const statements = importState.statements;
+  if (!connection || !statements.length) return;
+  const continueOnError = document.querySelector('input[name="importErrorMode"]:checked')?.value === "continue";
+  const atomic = $("#importAtomic").checked && !$("#importAtomic").disabled;
+  const allowed = await guardStatements(connection, statements.map((text) => analyzeStatement(text)), { title: `Import ${statements.length.toLocaleString()} statements?`, confirmLabel: "Import" });
+  if (!allowed) return;
+  if ((owner?.transaction || "idle") !== "idle") throw new Error("This connection has an open transaction. Commit or roll it back before importing.");
+  const config = connectionConfig(connection);
+  Object.assign(importState, { running: true, cancelled: false });
+  state.mutationBusy = true;
+  updateQueryControls();
+  $("#importProgress").hidden = false;
+  $("#cancelImportButton").hidden = false;
+  $("#runImportButton").disabled = true;
+  $("#openImportInEditorButton").hidden = true;
+  const errors = [];
+  let executed = 0, failed = 0, done = 0;
+  const startedAt = performance.now();
+  const progress = () => {
+    $("#importProgressBar").value = done / statements.length;
+    $("#importProgressText").textContent = `${done.toLocaleString()} / ${statements.length.toLocaleString()} statements${failed ? ` · ${failed.toLocaleString()} failed` : ""}`;
+  };
+  progress();
+  const runBatch = async (batch, offset, options = {}) => {
+    importState.queryId = uid();
+    const { data } = await api("/api/query", { config, statements: batch.map((sql) => ({ sql, params: [] })), queryId: importState.queryId, continueOnError: options.continueOnError, maxErrors: 100 });
+    if (owner) owner.transaction = data.transaction;
+    for (const error of data.errors) errors.push({ ...error, statementIndex: error.statementIndex + offset });
+    return data;
+  };
+  let outcome = "done";
+  try {
+    if (atomic) await runBatch(["BEGIN"], 0);
+    for (let offset = 0; offset < statements.length; offset += importBatchSize) {
+      if (importState.cancelled) { outcome = "cancelled"; break; }
+      const batch = statements.slice(offset, offset + importBatchSize);
+      const data = await runBatch(batch, offset, { continueOnError: continueOnError && !atomic });
+      executed += data.executed;
+      failed += data.failed;
+      done = offset + data.executed + data.failed;
+      progress();
+      renderImportErrors(errors, failed);
+      if (data.cancelled) { outcome = "cancelled"; break; }
+      if (data.failed && (!continueOnError || atomic)) { outcome = "failed"; break; }
+    }
+    if (atomic) await runBatch([outcome === "done" ? "COMMIT" : "ROLLBACK"], 0);
+  } catch (error) {
+    outcome = "failed";
+    errors.push({ statementIndex: done, message: error.message });
+    renderImportErrors(errors, failed + 1);
+    if (atomic) await runBatch(["ROLLBACK"], 0).catch(() => {});
+  } finally {
+    Object.assign(importState, { running: false, queryId: null });
+    state.mutationBusy = false;
+    $("#cancelImportButton").hidden = true;
+    $("#runImportButton").disabled = false;
+    updateQueryControls();
+    renderTransactionPill();
+  }
+  const seconds = formatDuration(performance.now() - startedAt);
+  const kept = atomic && outcome !== "done" ? " Rolled back: nothing was changed." : "";
+  const summary = outcome === "done"
+    ? `Imported ${executed.toLocaleString()} statements in ${seconds}${failed ? ` · ${failed.toLocaleString()} skipped after errors` : ""}.`
+    : outcome === "cancelled"
+      ? `Stopped after ${done.toLocaleString()} of ${statements.length.toLocaleString()} statements.${kept}`
+      : `Failed at statement ${((errors[0]?.statementIndex ?? done) + 1).toLocaleString()}.${kept || (executed ? ` ${executed.toLocaleString()} statements before it were applied.` : "")}`;
+  $("#importStatus").textContent = summary;
+  $("#importStatus").className = outcome === "done" && !failed ? "status-ok" : "status-error";
+  addHistoryEntry("import", `Import ${$("#importFile").files?.[0]?.name || "SQL"} · ${summary}`, { status: outcome === "done" ? "ok" : "error" });
+  if (executed && sqlMayChangeSchema(importState.content)) await refreshSchema();
+  if (outcome === "done" && !failed) showToast(summary);
 }
 
 async function runImport(event) {
@@ -5482,15 +6130,15 @@ async function runImport(event) {
   const owner = activeConnectionTab();
   if (type !== "sql" && (!table || !canReplaceTableRows())) return;
   const submit = $("#importForm [type=submit]");
-  submit.disabled = true;
   try {
+    if (type === "sql") {
+      if (!importState.statements.length) await previewImportFile();
+      await runSqlImport();
+      return;
+    }
+    submit.disabled = true;
     const content = await file.text();
     if (activeConnectionTab() !== owner) throw new Error("Connection changed. Open Import again.");
-    if (type === "sql") {
-      createSqlTab(content, file.name.replace(/\.sql$/i, ""));
-      $("#importDialog").close();
-      await runSql(content); return;
-    }
     const rows = type === "json" ? parseJsonRows(content) : parseCsv(content);
     if (!rows.length) throw new Error("No import rows found.");
     state.mutationBusy = true;
@@ -5500,8 +6148,8 @@ async function runImport(event) {
     $("#importDialog").close();
     await openTable(table.schema, table.table, table.offset, { force: true });
     showToast(`Imported ${response.data.inserted} rows.`);
-  } catch (error) { $("#importStatus").textContent = error.message; }
-  finally { state.mutationBusy = false; submit.disabled = false; updateQueryControls(); }
+  } catch (error) { $("#importStatus").textContent = error.message; $("#importStatus").className = "status-error"; }
+  finally { if (!importState.running) { state.mutationBusy = false; submit.disabled = false; updateQueryControls(); } }
 }
 
 async function copyTableDdl() {
@@ -5723,10 +6371,25 @@ async function saveStructureChanges() {
   try {
     const sql = collectStructureSql();
     if (!sql.trim()) { showToast("No structure changes to save."); return; }
+    const statements = statementRanges(sql).filter((range) => range.hasCode).map((range) => range.text);
+    const allowed = await guardStatements(activeConnection(), statements, {
+      alwaysReview: true,
+      title: "Apply structure changes?",
+      subtitle: `${state.currentTable.schema}.${state.currentTable.table} · ${statements.length} statement${statements.length === 1 ? "" : "s"}`,
+      confirmLabel: "Apply changes",
+      footnote: "Runs in one transaction: if any statement fails, nothing is changed."
+    });
+    if (!allowed || state.mutationBusy) return;
     state.mutationBusy = true;
     updateStructureSaveState(); updateQueryControls();
     setBusy("Saving structure…");
-    await api("/api/query", { config: connectionConfig(), sql });
+    try {
+      await api("/api/execute", { config: connectionConfig(), statements, atomic: true });
+    } catch (error) {
+      const index = Number.isInteger(error.statementIndex) ? error.statementIndex : null;
+      throw new Error(`${index !== null && statements.length > 1 ? `Statement ${index + 1}: ` : ""}${error.message}${error.rolledBack ? " Nothing was changed." : ""}`);
+    }
+    addHistoryEntry("change", `Structure of ${state.currentTable.schema}.${state.currentTable.table}`, { sql: `${statements.join(";\n")};` });
     // DDL has succeeded. Clear the saved draft before refreshing metadata so a
     // metadata failure cannot tempt the user to apply the same migration twice.
     $$("#structureBody tr[data-kind]").forEach((row) => {
@@ -5790,9 +6453,12 @@ async function saveTypeChanges(event) {
     $("#typeStatus").textContent = "No changes.";
     return;
   }
+  const statements = statementRanges(sql).filter((range) => range.hasCode).map((range) => range.text);
+  if (!(await guardStatements(activeConnection(), statements, { alwaysReview: true, title: "Change enum values?", confirmLabel: "Apply" }))) return;
   $("#typeStatus").textContent = "Saving...";
   try {
-    await api("/api/query", { config: connectionConfig(), sql });
+    const { data } = await api("/api/query", { config: connectionConfig(), statements: statements.map((text) => ({ sql: text, params: [] })) });
+    if (data.errors.length) throw new Error(`${statements.length > 1 ? `Statement ${data.errors[0].statementIndex + 1}: ` : ""}${data.errors[0].message}${data.executed ? ` (${data.executed} earlier change${data.executed === 1 ? " was" : "s were"} applied)` : ""}`);
     $("#typeDialog").close();
     await refreshSchema();
     showToast("Custom type saved.");
@@ -5848,10 +6514,23 @@ function renderResults() {
   $("#exportResultCsvButton").disabled = !canExport;
   $("#exportResultJsonButton").disabled = !canExport;
   $("#resultElapsed").textContent = result?.elapsedMs != null ? formatDuration(result.elapsedMs) : "No query";
+  if (sqlTab.runOutcome && view !== "chart") {
+    const banner = document.createElement("div");
+    banner.className = `run-outcome ${sqlTab.runOutcome.failed ? "failed" : sqlTab.runOutcome.cancelled ? "cancelled" : ""}`;
+    banner.setAttribute("role", "status");
+    const text = document.createElement("span"); text.textContent = sqlTab.runOutcome.summary;
+    banner.append(text);
+    if (sqlTab.runOutcome.failed && view !== "message") {
+      const show = menuButton("Show errors", () => { sqlTab.resultView = "message"; renderResults(); });
+      show.className = "link-button";
+      banner.append(show);
+    }
+    body.append(banner);
+  }
   if (results.length > 1 && view !== "message") {
     const switcher = document.createElement("div"); switcher.className = "result-set-switcher";
     results.forEach((set, index) => {
-      const button = menuButton(`${index + 1}. ${set.command || "Result"} · ${set.rowCount ?? set.rows?.length ?? 0} rows`, () => {
+      const button = menuButton(`${set.statementLabel || index + 1}${set.statementLabel ? " ·" : "."} ${set.command || "Result"} · ${set.rowCount ?? set.rows?.length ?? 0} rows`, () => {
         sqlTab.activeResultIndex = index; sqlTab.resultSearch = "";
         state.selectedResultRows = new Set(); state.resultSelectionAnchorIndex = null;
         syncActiveSqlResultState(sqlTab); renderResults();
@@ -5868,7 +6547,7 @@ function renderResults() {
     if (!messages.length) { body.innerHTML = '<div class="empty-state">Query status and errors will appear here.</div>'; return; }
     const log = document.createElement("div"); log.className = "message-log";
     for (const message of messages) {
-      const item = document.createElement("div"); item.className = `message-item ${message.status === "error" ? "error" : ""}`;
+      const item = document.createElement("div"); item.className = `message-item ${message.status === "error" ? "error" : message.status === "notice" ? "notice" : ""}`;
       const meta = document.createElement("div"); meta.className = "message-meta";
       meta.textContent = `${formatLogTime(message.createdAt)} · ${message.source} · ${message.elapsedMs != null ? formatDuration(message.elapsedMs) : ""}${message.rowCount != null ? ` · ${message.rowCount} rows` : ""}`;
       const pre = document.createElement("pre"); pre.textContent = message.error || message.sql;
@@ -5998,11 +6677,13 @@ function restoreSqlEditorSelection(selection, options = {}) {
 
 async function runSqlPreservingEditorSelection(sql, selection = sqlEditorSelection()) {
   const origin = activeSqlTab();
+  const base = editorOffsetFor(sql);
   restoreSqlEditorSelection(selection);
+  let outcome = null;
   try {
-    await runSql(sql);
+    outcome = await runSql(sql, { base });
   } finally {
-    if (activeSqlTab() === origin) restoreSqlEditorSelection(selection);
+    if (activeSqlTab() === origin) restoreSqlEditorSelection(outcome?.errorSelection || selection);
   }
 }
 
@@ -6580,47 +7261,222 @@ function sqlMayChangeSchema(sql) {
     || /\balter\s+type\b/i.test(sql || "");
 }
 
-async function runSql(sql) {
+function connectionStatusColor(connection) {
+  return connection?.statusColor || tagColor(connection?.tag, connection?.tagColor);
+}
+
+function connectionReviewInfo(connection) {
+  return {
+    name: connection.name || connection.database,
+    database: connection.database,
+    tag: normalizeTag(connection.tag),
+    color: connectionStatusColor(connection),
+    policyLabel: normalizeSafeMode(connection.safeMode) === "silent" ? "" : safeModeLabels[normalizeSafeMode(connection.safeMode)]
+  };
+}
+
+function reauthOptions(connection) {
+  const secret = connection.password || connection.name || connection.database || "";
+  return {
+    verify: (value) => value === secret,
+    verifyLabel: connection.password ? "Database password" : "Connection name",
+    verifyHint: connection.password
+      ? `Type the password for ${connection.user || "this user"}@${connection.host} to continue.`
+      : `Type “${secret}” to continue.`
+  };
+}
+
+/** Shows the review dialog the connection's safe mode asks for. Resolves false when the user cancels. */
+async function guardStatements(connection, statements, options = {}) {
+  const analyses = statements.map((statement) => (typeof statement === "string" ? analyzeStatement(statement) : statement));
+  const decision = evaluateSafety(analyses, connection.safeMode, { warnUnbounded: state.settings.warnUnboundedWrites !== false });
+  if (decision.level === "none" && !options.alwaysReview) return true;
+  return reviewDialog({
+    title: options.title || (decision.level === "confirm" ? "Confirm before running" : "Run these statements?"),
+    subtitle: options.subtitle,
+    connection: connectionReviewInfo(connection),
+    statements: analyses,
+    reasons: decision.reasons,
+    level: decision.level,
+    destructive: options.destructive,
+    confirmLabel: options.confirmLabel || "Run",
+    footnote: options.footnote,
+    ...(decision.level === "confirm" ? reauthOptions(connection) : {})
+  });
+}
+
+function variableSyntax() {
+  return state.settings.variableSyntax || "colon";
+}
+
+/** Asks for :variables used in the given statements. Resolves {} when there are none, null when cancelled. */
+async function resolveQueryVariables(texts) {
+  const syntax = variableSyntax();
+  if (syntax === "off") return {};
+  const names = [...new Set(texts.flatMap((text) => findVariables(text, syntax)))];
+  if (!names.length) return {};
+  const previous = load(storageKeys.variables, {});
+  const values = await variablesDialog({ names, previous, statementCount: texts.length });
+  if (!values) return null;
+  save(storageKeys.variables, { ...previous, ...values });
+  return values;
+}
+
+function bindQueryVariables(text, values) {
+  const syntax = variableSyntax();
+  if (syntax === "off" || !Object.keys(values).length) return { sql: text, params: [] };
+  return bindVariables(text, values, syntax);
+}
+
+/** Offset of `sql` in the editor, so error positions can point at the right character. */
+function editorOffsetFor(sql) {
+  const editor = $("#sqlEditor");
+  const value = editor?.value || "";
+  if (sql === value) return 0;
+  if (editor.selectionStart !== editor.selectionEnd && value.slice(editor.selectionStart, editor.selectionEnd) === sql) return editor.selectionStart;
+  const range = statementRangeAtCursor(value, editor.selectionStart);
+  if (range?.text === sql) return range.textStart;
+  const index = value.indexOf(sql);
+  return index >= 0 ? index : null;
+}
+
+function lineAndColumn(text, offset) {
+  const before = text.slice(0, offset);
+  const line = before.split("\n").length;
+  return { line, column: offset - before.lastIndexOf("\n") };
+}
+
+function describeRunOutcome(data) {
+  const parts = [`${data.executed} of ${data.total} statement${data.total === 1 ? "" : "s"} ran`];
+  if (data.failed) parts.push(`${data.failed} failed`);
+  if (data.skipped) parts.push(`${data.skipped} skipped`);
+  if (data.cancelled) parts.push("cancelled");
+  return parts.join(" · ");
+}
+
+function renderTransactionPill() {
+  const pill = $("#transactionPill");
+  if (!pill) return;
+  const status = activeConnectionTab()?.transaction || "idle";
+  pill.hidden = status === "idle" || !activeConnection();
+  pill.classList.toggle("failed", status === "failed");
+  $("#transactionPillLabel").textContent = status === "failed" ? "Transaction failed · roll back" : "Transaction open";
+  $("#transactionCommitButton").hidden = status === "failed";
+}
+
+async function endTransaction(command) {
+  const connection = activeConnection();
+  const owner = activeConnectionTab();
+  if (!connection || !owner) return;
+  try {
+    const response = await api("/api/query", { config: connectionConfig(connection), statements: [{ sql: command, params: [] }] });
+    owner.transaction = response.data.transaction;
+    if (response.data.errors?.length) throw new Error(response.data.errors[0].message);
+    showToast(command === "COMMIT" ? "Transaction committed." : "Transaction rolled back.");
+  } catch (error) {
+    showToast(error.message, "error");
+  } finally {
+    renderTransactionPill();
+  }
+}
+
+async function runSql(sql, options = {}) {
   const connection = activeConnection();
   const sqlTab = activeSqlTab();
   const owner = activeConnectionTab();
-  if (!connection) { showToast("Connect first.", "error"); return; }
-  if (!sql.trim()) { showToast("SQL is empty.", "error"); return; }
-  if (sqlTab.running || state.mutationBusy) return;
+  if (!connection) { showToast("Connect first.", "error"); return null; }
+  if (!sql.trim()) { showToast("SQL is empty.", "error"); return null; }
+  if (sqlTab.running || state.mutationBusy) return null;
+  const ranges = statementRanges(sql).filter((range) => range.hasCode);
+  if (!ranges.length) { showToast("Nothing to run: the selection only has comments.", "error"); return null; }
+  const base = options.base === undefined ? editorOffsetFor(sql) : options.base;
   saveActiveSqlTab();
+  const values = await resolveQueryVariables(ranges.map((range) => range.text));
+  if (!values) { setReady("Run cancelled"); return null; }
+  let statements;
+  try {
+    statements = ranges.map((range) => bindQueryVariables(range.text, values));
+  } catch (error) {
+    showToast(error.message, "error");
+    return null;
+  }
+  const allowed = await guardStatements(connection, ranges.map((range) => analyzeStatement(range.text, range.textStart)));
+  if (!allowed) { setReady("Run cancelled"); return null; }
+  if (sqlTab.running || state.mutationBusy) return null;
   sqlTab.running = true;
   sqlTab.queryId = uid();
   const database = connection.database;
   const current = () => activeConnectionTab() === owner && activeSqlTab() === sqlTab && connection.database === database;
   showSqlMode();
   updateQueryControls();
-  setBusy("Running SQL…");
+  setBusy(ranges.length > 1 ? `Running ${ranges.length} statements…` : "Running SQL…");
+  let errorSelection = null;
   try {
-    const response = await api("/api/query", { config: connectionConfig(connection), sql, queryId: sqlTab.queryId });
-    sqlTab.resultSets = (response.data.results || []).map((result) => ({ ...result, elapsedMs: response.data.elapsedMs }));
+    const response = await api("/api/query", {
+      config: connectionConfig(connection),
+      statements,
+      queryId: sqlTab.queryId,
+      continueOnError: Boolean(state.settings.continueOnError)
+    });
+    const data = response.data;
+    if (owner) owner.transaction = data.transaction;
+    const label = (index) => ranges.length > 1 ? `Statement ${index + 1}` : "";
+    sqlTab.resultSets = (data.results || []).map((result) => ({ ...result, statementLabel: label(result.statementIndex) }));
     sqlTab.activeResultIndex = 0;
-    sqlTab.resultView = "data";
     sqlTab.resultSearch = "";
-    appendQueryMessage({ status: "ok", source: "SQL", sql, elapsedMs: response.data.elapsedMs, rowCount: sqlTab.resultSets.reduce((sum, result) => sum + (result.rowCount ?? result.rows?.length ?? 0), 0) }, { owner, targetSqlTab: sqlTab });
+    sqlTab.runOutcome = ranges.length > 1 || data.errors.length || data.cancelled ? { summary: describeRunOutcome(data), failed: data.failed, cancelled: data.cancelled } : null;
+    const rowCount = sqlTab.resultSets.reduce((sum, result) => sum + (result.rowCount ?? result.rows?.length ?? 0), 0);
+    for (const notice of data.notices || []) {
+      appendQueryMessage({ status: "notice", source: `${notice.severity}${label(notice.statementIndex) ? ` · ${label(notice.statementIndex)}` : ""}`, sql: notice.message }, { owner, targetSqlTab: sqlTab });
+    }
+    for (const error of data.errors || []) {
+      const range = ranges[error.statementIndex];
+      let where = "";
+      if (range && base !== null) {
+        const bound = statements[error.statementIndex];
+        const offset = base + range.textStart + (error.position && !bound.params.length ? error.position - 1 : 0);
+        const { line, column } = lineAndColumn($("#sqlEditor").value, offset);
+        where = ` · line ${line}, column ${column}`;
+        if (!errorSelection) {
+          const word = error.position && !bound.params.length ? (range.text.slice(error.position - 1).match(/^[\p{L}\p{N}_$."]+/u)?.[0]?.length || 1) : range.text.length;
+          errorSelection = { start: offset, end: offset + word, direction: "none" };
+        }
+      }
+      const detail = [error.message, error.detail && `Detail: ${error.detail}`, error.hint && `Hint: ${error.hint}`].filter(Boolean).join("\n");
+      appendQueryMessage({ status: "error", source: `${label(error.statementIndex) || "SQL"}${where}`, sql: range?.text || sql, error: detail }, { owner, targetSqlTab: sqlTab });
+    }
+    if (!data.errors.length) appendQueryMessage({ status: "ok", source: "SQL", sql, elapsedMs: data.elapsedMs, rowCount }, { owner, targetSqlTab: sqlTab });
+    sqlTab.resultView = data.errors.length && !sqlTab.resultSets.some((result) => result.fields?.length) ? "message" : "data";
+    pushHistory(sql, { status: data.errors.length ? "error" : "ok", elapsedMs: data.elapsedMs, rowCount, error: data.errors[0]?.message || "" });
     if (current()) {
       state.selectedResultRows = new Set();
       state.resultSelectionAnchorIndex = null;
       syncActiveSqlResultState(sqlTab);
       renderResults();
-      if (sqlMayChangeSchema(sql) && !hasStructureChanges()) { await refreshSchema(); if (current()) renderStructure(state.currentTableInfo); }
-      pushHistory(sql);
-      setReady(`Done in ${formatDuration(response.data.elapsedMs)}`);
+      if (data.executed && sqlMayChangeSchema(sql) && !hasStructureChanges()) { await refreshSchema(); if (current()) renderStructure(state.currentTableInfo); }
+      if (data.errors.length) {
+        const first = data.errors[0];
+        setReady(data.cancelled ? "Query cancelled" : `${describeRunOutcome(data)}`);
+        showToast(data.cancelled ? "Query cancelled." : `${label(first.statementIndex) ? `${label(first.statementIndex)}: ` : ""}${first.message}`, data.cancelled ? "ok" : "error", { log: false });
+      } else {
+        setReady(`Done in ${formatDuration(data.elapsedMs)}${ranges.length > 1 ? ` · ${ranges.length} statements` : ""}`);
+      }
     }
   } catch (error) {
     sqlTab.resultView = "message";
+    sqlTab.runOutcome = null;
+    if (owner && error.stage !== "auth") owner.transaction = owner.transaction || "idle";
     appendQueryMessage({ status: "error", source: "SQL", sql, error: error.message }, { owner, targetSqlTab: sqlTab });
+    pushHistory(sql, { status: "error", error: error.message });
     if (current()) { renderResults(); setReady("Query stopped or failed"); showToast(error.message, "error", { log: false }); }
   } finally {
     sqlTab.running = false;
     sqlTab.queryId = null;
     if (current()) updateQueryControls();
     renderSqlTabs();
+    renderTransactionPill();
   }
+  return { errorSelection };
 }
 
 function mapSqlOutsideLiterals(sql, transform) {
@@ -7058,7 +7914,36 @@ function acceptSqlSuggestion() {
   showToast("SQL suggestion accepted.");
 }
 
-async function commitEdits(changes = state.pendingEdits, objectChanges = state.pendingObjectDeletes) {
+/** Builds the exact statements a save will run and shows them when safe mode, drops or the user ask for it. */
+async function reviewPendingChanges(connection, config, table, rowChanges, objectDeletes, options = {}) {
+  setBusy("Preparing changes…");
+  try {
+    const statements = [];
+    if (rowChanges.length) {
+      const { data } = await api("/api/commit-table-edits", { config, schema: table.schema, table: table.table, primaryKey: table.primaryKey, changes: rowChanges, dryRun: true });
+      statements.push(...data.statements);
+    }
+    if (objectDeletes.length) {
+      const { data } = await api("/api/commit-object-deletes", { config, changes: objectDeletes, dryRun: true });
+      statements.push(...data.statements);
+    }
+    setReady("Review changes");
+    return await guardStatements(connection, statements, {
+      alwaysReview: options.alwaysReview || objectDeletes.length > 0,
+      title: options.alwaysReview ? "Review pending changes" : "Save changes?",
+      subtitle: `${statements.length} statement${statements.length === 1 ? "" : "s"} will run in one transaction.`,
+      destructive: objectDeletes.length > 0 || rowChanges.some((change) => change.action?.startsWith("delete")),
+      confirmLabel: "Save changes",
+      footnote: "Literal values are shown inline for review; Quarry sends them as bound parameters."
+    });
+  } catch (error) {
+    setReady("Save failed · Pending changes kept");
+    showToast(error.message, "error");
+    return false;
+  }
+}
+
+async function commitEdits(changes = state.pendingEdits, objectChanges = state.pendingObjectDeletes, options = {}) {
   if (state.mutationBusy) return;
   const savingAll = changes === state.pendingEdits;
   document.activeElement?.blur();
@@ -7071,6 +7956,9 @@ async function commitEdits(changes = state.pendingEdits, objectChanges = state.p
   const table = state.currentTable;
   const config = connectionConfig();
   if (rowChanges.length && !table) { showToast("Open a table before saving row edits.", "error"); return; }
+  const connection = activeConnection();
+  if (!(await reviewPendingChanges(connection, config, table, rowChanges, objectDeletes, { alwaysReview: Boolean(options.preview) }))) return;
+  if (state.mutationBusy) return;
   state.mutationBusy = true;
   updateApplySelectedState(); updateQueryControls();
   $("#dataGrid").setAttribute("aria-busy", "true");
@@ -7133,8 +8021,13 @@ function saveSettings(event) {
     sqlGenerationSystemPrompt: $("#sqlGenerationSystemPrompt").value.trim() || defaultSqlGenerationSystemPrompt,
     aiSendSchemaInfo: $("#aiSendSchemaInfo").checked,
     aiReadOnlyOnly: $("#aiReadOnlyOnly").checked,
-    rememberSecrets: $("#rememberSecrets").checked
+    rememberSecrets: $("#rememberSecrets").checked,
+    warnUnboundedWrites: $("#warnUnboundedWrites").checked,
+    continueOnError: $("#continueOnError").checked,
+    variableSyntax: $("#variableSyntax").value,
+    historyLimit: Math.min(Math.max(Number($("#historyLimit").value) || 500, 50), 5000)
   };
+  if (state.history.length > historyLimit()) { state.history = state.history.slice(0, historyLimit()); save(storageKeys.history, state.history); renderHistory(); }
   saveSettingsState();
   saveConnections();
   renderSqlGenerationMenu();
@@ -7149,6 +8042,10 @@ function hydrateSettings() {
   $("#aiSendSchemaInfo").checked = aiSendSchemaInfo();
   $("#aiReadOnlyOnly").checked = aiReadOnlyOnly();
   $("#rememberSecrets").checked = state.settings.rememberSecrets !== false;
+  $("#warnUnboundedWrites").checked = state.settings.warnUnboundedWrites !== false;
+  $("#continueOnError").checked = Boolean(state.settings.continueOnError);
+  $("#variableSyntax").value = state.settings.variableSyntax || "colon";
+  $("#historyLimit").value = historyLimit();
   renderTagDatalist();
 }
 
@@ -7241,7 +8138,8 @@ function bindEvents() {
   $("#commitButton").addEventListener("click", () => commitEdits());
   $("#applySelectedButton").addEventListener("click", () => commitEdits());
   $("#closeRowInspectorButton").addEventListener("click", closeRowInspector);
-  $("#refreshWorkspaceButton").addEventListener("click", () => refreshCurrentDataTable());
+  $("#refreshWorkspaceButton").addEventListener("click", () => workspaceMode() === "tool" ? refreshToolPanels() : refreshCurrentDataTable());
+  bindFeatureEvents();
   $("#refreshDataButton").addEventListener("click", () => refreshCurrentDataTable());
   $("#prevPageButton").addEventListener("click", () => loadTablePage("prev"));
   $("#nextPageButton").addEventListener("click", () => loadTablePage("next"));
@@ -7259,6 +8157,22 @@ function bindEvents() {
   $("#exportDbButton").addEventListener("click", (event) => exportDatabase(event.currentTarget));
   $("#importButton").addEventListener("click", openImportDialog);
   $("#importForm").addEventListener("submit", runImport);
+  $("#importFile").addEventListener("change", () => void previewImportFile());
+  $("#importType").addEventListener("change", () => void previewImportFile());
+  $("#openImportInEditorButton").addEventListener("click", () => {
+    const file = $("#importFile").files?.[0];
+    if (!importState.content) return;
+    createSqlTab(importState.content, file?.name.replace(/\.sql$/i, "") || "Import");
+    $("#importDialog").close();
+  });
+  $("#cancelImportButton").addEventListener("click", async () => {
+    importState.cancelled = true;
+    $("#cancelImportButton").disabled = true;
+    $("#importStatus").textContent = "Stopping after the current statement…";
+    if (importState.queryId) await api("/api/cancel-query", { config: connectionConfig(), queryId: importState.queryId }).catch(() => {});
+    $("#cancelImportButton").disabled = false;
+  });
+  $("#importDialog").addEventListener("cancel", (event) => { if (importState.running) event.preventDefault(); });
   $("#typeForm").addEventListener("submit", saveTypeChanges);
   $("#addEnumValueButton").addEventListener("click", () => appendEnumInput(""));
   $("#exportResultCsvButton").addEventListener("click", (event) => exportActiveResult("csv", event.currentTarget));
@@ -7307,6 +8221,25 @@ function bindEvents() {
     const favorite = state.favorites.find((item) => item.id === state.openFavoriteMenuId);
     if (!action || !favorite) return;
     if (action === "rename") renameFavorite(favorite.id);
+    if (action === "details") {
+      closeFavoriteMenu();
+      const folders = [...new Set(state.favorites.map((item) => item.folder).filter(Boolean))].sort();
+      const values = await formDialog({
+        title: "Saved query details",
+        subtitle: favorite.connectionName ? `${favorite.connectionName}${favorite.database ? ` · ${favorite.database}` : ""}` : "",
+        icon: "star",
+        fields: [
+          { name: "title", label: "Name", value: favorite.title || "", required: true },
+          { name: "folder", label: "Folder", value: favorite.folder || "", placeholder: "Reports", options: folders },
+          { name: "keywords", label: "Keywords", value: favorite.keywords || "", placeholder: "billing, monthly", hint: "Searchable in Favorites and Go to anything (⌘P)." }
+        ]
+      });
+      if (!values) return;
+      state.favorites = state.favorites.map((item) => (item.id === favorite.id ? { ...item, ...values, updatedAt: Date.now() } : item));
+      save(storageKeys.favorites, state.favorites);
+      renderFavorites();
+      return;
+    }
     if (action === "copy") {
       await writeClipboard(favorite.sql);
       showToast("Copied favorite SQL.");
@@ -7334,15 +8267,26 @@ function bindEvents() {
     state.favorites = [];
     saveFavorites();
   });
-  $("#connectionForm").addEventListener("submit", (event) => {
+  $("#connectionForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const connection = readConnectionForm();
     if (!connection.name || !connection.host || !connection.database || !connection.user) {
       $("#connectionFormStatus").textContent = "Fill the required fields.";
+      $("#connectionFormStatus").className = "status-error";
       return;
     }
-    if (upsertConnection(connection)) $("#connectionDialog").close();
+    const existing = state.connections.find((item) => item.id === connection.id);
+    if (existing && !(await allowSafeModeChange(existing, connection.safeMode))) return;
+    if (!upsertConnection(connection)) return;
+    $("#connectionDialog").close();
+    if (event.submitter?.value === "connect") void connect(connection.id);
   });
+  $("#connSafeMode").addEventListener("change", updateSafeModeHint);
+  $("#connStatusColorSame").addEventListener("change", () => {
+    $("#connStatusColor").disabled = $("#connStatusColorSame").checked;
+    if ($("#connStatusColorSame").checked) $("#connStatusColor").value = $("#connTagColor").value;
+  });
+  $("#connTagColor").addEventListener("input", () => { if ($("#connStatusColorSame").checked) $("#connStatusColor").value = $("#connTagColor").value; });
   $("#connTag").addEventListener("input", () => {
     applyStoredTagColorToForm();
   });
@@ -7350,28 +8294,7 @@ function bindEvents() {
     $("#connTag").value = normalizeTag($("#connTag").value);
     applyStoredTagColorToForm();
   });
-  $("#testConnectionButton").addEventListener("click", async () => {
-    const testButton = $("#testConnectionButton");
-    testButton.classList.remove("test-success", "test-error");
-    testButton.disabled = true;
-    setConnectionTestButton("Testing...");
-    $("#connectionFormStatus").textContent = "Testing...";
-    try {
-      const test = await api("/api/test-connection", { config: connectionConfig(readConnectionForm()) });
-      $("#connectionFormStatus").textContent = `Connected as ${test.data.user}`;
-      $("#connectionFormStatus").className = "status-ok";
-      setConnectionTestButton("Connected", "success");
-    } catch (error) {
-      $("#connectionFormStatus").textContent = error.message;
-      $("#connectionFormStatus").className = "status-error";
-      setConnectionTestButton("Failed", "error");
-    } finally {
-      testButton.disabled = false;
-      setTimeout(() => {
-        setConnectionTestButton();
-      }, 2600);
-    }
-  });
+  $("#testConnectionButton").addEventListener("click", () => void runConnectionDiagnostics());
   $("#importUrlButton").addEventListener("click", importConnectionUrl);
   $("#chooseSshKeyButton").addEventListener("click", async () => {
     if (window.desktopApi?.chooseSshKey) {
@@ -7613,6 +8536,22 @@ function handleCellNavigation(event, cell, tr, row, fields, source, edit = null)
   }
 }
 
+/** Reverts the most recent pending grid change (cell edit, inserted row or delete mark). */
+function undoPendingEdit() {
+  if (state.mutationBusy || !state.currentTable || !state.pendingEdits.length) return;
+  const change = state.pendingEdits.at(-1);
+  state.pendingEdits = state.pendingEdits.slice(0, -1);
+  const rows = state.currentTable.rows;
+  const row = rows.find((item, index) => dataRowKey(item, index, state.currentTable) === change.rowKey);
+  if (change.action === "insert") state.currentTable.rows = rows.filter((item) => item !== row);
+  else if (change.action === "update" && row) row[change.column] = change.originalValue;
+  else if (row) delete row.__pendingDelete;
+  if (activeTableTab()) activeTableTab().pendingEdits = [...state.pendingEdits];
+  renderDataGrid(state.currentTable, true);
+  updateApplySelectedState();
+  setReady(change.action === "update" ? `Undid edit to ${change.column}` : change.action === "insert" ? "Removed new row" : "Unmarked row for deletion");
+}
+
 function discardPendingEdits(ask = true) {
   if (state.mutationBusy) return false;
   const count = state.pendingEdits.length + state.pendingObjectDeletes.length;
@@ -7732,18 +8671,24 @@ function commandList() {
     { label: "SQL workspace", keys: "⌘1", run: showSqlMode },
     { label: "Data workspace", keys: "⌘2", run: showDataMode },
     { label: "Structure workspace", keys: "⌘3", run: showStructureMode },
+    { label: "Commit open transaction", keys: "", run: () => endTransaction("COMMIT"), disabled: activeConnectionTab()?.transaction !== "active" },
+    { label: "Roll back open transaction", keys: "", run: () => endTransaction("ROLLBACK"), disabled: (activeConnectionTab()?.transaction || "idle") === "idle" },
     { label: "Run current statement or selection", keys: "⌘Enter", run: () => runSqlPreservingEditorSelection(selectedSqlStatement()), disabled: !activeConnection() || activeSqlTab()?.running },
     { label: "Run all SQL", keys: "⇧⌘Enter", run: () => runSqlPreservingEditorSelection($("#sqlEditor").value), disabled: !activeConnection() || activeSqlTab()?.running },
     { label: "Cancel running query", keys: "⌘.", run: cancelCurrentQuery, disabled: !activeSqlTab()?.running },
     { label: "Format SQL", keys: "⌥⌘L", run: formatSql },
     { label: "Focus SQL editor", keys: "⌘L", run: () => { showSqlMode(); $("#sqlEditor").focus(); } },
     { label: "Search rows or structure", keys: "⌘F", run: focusContextSearch },
-    { label: "Find a table", keys: "⌘P", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").focus(); } },
+    { label: "Go to table, query or connection", keys: "⌘P", run: () => setTimeout(() => openCommands(""), 0) },
+    { label: "Command palette", keys: "⌘K", run: () => setTimeout(() => openCommands(">"), 0) },
+    { label: "Filter sidebar objects", keys: "", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").focus(); } },
     { label: "Database filters", keys: "⇧⌘F", run: () => { showDataMode(); toggleFilterBar(true, { ensureRow: true }); }, disabled: !state.currentTable },
     { label: "Refresh current table or structure", keys: "⌘R", run: refreshCurrentDataTable, disabled: !state.currentTable },
     { label: "Save pending changes / favorite SQL", keys: "⌘S", run: saveCurrentContext },
     { label: "Discard pending row changes", keys: "", run: () => discardPendingEdits(), disabled: !state.pendingEdits.length && !state.pendingObjectDeletes.length },
-    { label: "Insert row using database defaults", keys: "⇧⌘N", run: addEmptyRow, disabled: !state.currentTable?.primaryKey?.length },
+    { label: "Insert row using database defaults", keys: "⇧⌘N", run: addEmptyRow, disabled: !canInsertRows() },
+    { label: "Undo last pending edit", keys: "⌘Z", run: undoPendingEdit, disabled: !state.pendingEdits.length },
+    { label: "Preview SQL for pending changes", keys: "⇧⌘P", run: () => commitEdits(state.pendingEdits, state.pendingObjectDeletes, { preview: true }), disabled: !state.pendingEdits.length && !state.pendingObjectDeletes.length },
     { label: "Collapse all expanded rows", keys: "⇧⌘L", run: collapseAllRows },
     { label: "Toggle sidebar", keys: "⌘B", run: toggleSidebar },
     { label: "New connection", keys: "⌥⌘N", run: () => openConnectionDialog() },
@@ -7763,32 +8708,112 @@ function saveCurrentContext() {
   const sql = $("#sqlEditor").value;
   if (sql.trim()) { addFavorite(sql, activeSqlTab()?.title); renderFavorites(); updateFavoriteSqlButton(); showToast("SQL saved to Favorites."); }
 }
-function renderCommands() {
-  const list = $("#commandList");
-  list.replaceChildren();
-  const query = $("#commandSearch").value.toLowerCase().trim();
-  commandList().filter((command) => command.label.toLowerCase().includes(query)).forEach((command) => {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "command-item";
-    button.disabled = Boolean(command.disabled);
-    const label = document.createElement("span"); label.textContent = command.label;
-    const key = document.createElement("kbd"); key.textContent = shortcutLabel(command.keys);
-    button.append(label, key);
-    button.addEventListener("click", () => { $("#commandDialog").close(); command.run(); });
-    list.append(button);
-  });
-  if (!list.children.length) list.innerHTML = '<p class="empty-state">No matching commands. Try “table”, “SQL” or “save”.</p>';
-}
 function shortcutLabel(keys) {
   return /Mac/i.test(navigator.platform) ? keys : keys.replaceAll("⌘", "Ctrl+").replaceAll("⇧", "Shift+").replaceAll("⌥", "Alt+").replaceAll("⌃", "Ctrl+");
 }
-function openCommands() {
-  if ($("dialog[open]")) return;
-  $("#commandSearch").value = "";
-  renderCommands();
-  $("#commandDialog").showModal();
-  $("#commandSearch").focus();
+function quickOpenItems() {
+  const items = [];
+  const connected = Boolean(activeConnection());
+  const kindIcons = { "VIEW": "view", "MATERIALIZED VIEW": "layers" };
+  const kindNames = { "BASE TABLE": "Table", "VIEW": "View", "MATERIALIZED VIEW": "Materialized view", "FOREIGN TABLE": "Foreign table", "PARTITIONED TABLE": "Partitioned table" };
+  if (connected) {
+    for (const schema of state.schemas) {
+      items.push({ id: `schema:${schema.name}`, section: "Schemas", label: schema.name, detail: `${schema.tables.length} objects`, icon: "folder", action: "Show", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); state.selectedSchema = schema.name; renderSchema(); } });
+      for (const table of schema.tables) {
+        const kind = table.type || "BASE TABLE";
+        items.push({
+          id: `table:${schema.name}.${table.name}`,
+          section: "Tables & views",
+          label: table.name,
+          detail: `${schema.name} · ${kindNames[kind] || "Table"}`,
+          keywords: `${schema.name}.${table.name} ${(table.columns || []).map((column) => column.name).join(" ")}`,
+          icon: kindIcons[kind] || "table",
+          action: "Open",
+          run: () => { void openTable(schema.name, table.name); }
+        });
+      }
+    }
+    for (const fn of state.catalog?.functions || []) {
+      items.push({ id: `function:${fn.oid}`, section: "Functions", label: fn.name, detail: `${fn.schema} · ${fn.kind} (${fn.args || ""})${fn.result ? ` → ${fn.result}` : ""}`, icon: "func", action: "Definition", run: ({ newTab }) => openObjectDefinition("function", fn.oid, `${fn.schema}.${fn.name}`, newTab) });
+    }
+    for (const sequence of state.catalog?.sequences || []) {
+      items.push({ id: `sequence:${sequence.oid}`, section: "Sequences", label: sequence.name, detail: [sequence.schema, sequence.owned_by && `owned by ${sequence.owned_by}`].filter(Boolean).join(" · "), icon: "hash", action: "Definition", run: ({ newTab }) => openObjectDefinition("sequence", sequence.oid, `${sequence.schema}.${sequence.name}`, newTab) });
+    }
+    for (const type of state.catalog?.customTypes || []) {
+      items.push({ id: `type:${type.schema}.${type.name}`, section: "Types", label: type.name, detail: `${type.schema} · ${type.kind || "type"}`, icon: "info", action: "Show", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").value = type.name; $("#objectSearch").dispatchEvent(new Event("input")); } });
+    }
+  }
+  for (const favorite of state.favorites) {
+    items.push({ id: `favorite:${favorite.id}`, section: "Saved queries", label: favorite.title || favorite.sql.slice(0, 60), detail: [favorite.folder, favorite.connectionName, favorite.database].filter(Boolean).join(" · "), keywords: `${favorite.keywords || ""} ${favorite.sql}`, icon: "star", action: "Open", run: () => { void openFavoriteSql(favorite); } });
+  }
+  for (const connection of state.connections) {
+    items.push({ id: `connection:${connection.id}`, section: "Connections", label: connection.name || connection.database, detail: [normalizeTag(connection.tag), `${connection.user}@${connection.host}`, connection.database].filter(Boolean).join(" · "), keywords: connection.group || "", icon: "database", action: "Connect", run: () => { void connect(connection.id); } });
+  }
+  const tools = [
+    { label: "ER diagram", keys: "⌘4", tool: "diagram", icon: "diagram" },
+    { label: "Processes", keys: "⌘5", tool: "processes", icon: "activity" },
+    { label: "Users and roles", keys: "⌘6", tool: "roles", icon: "users" }
+  ];
+  for (const tool of tools) items.push({ id: `tool:${tool.tool}`, section: "Commands", label: tool.label, keys: shortcutLabel(tool.keys), icon: tool.icon, disabled: !connected, run: () => { void showToolMode(tool.tool); } });
+  for (const command of commandList()) {
+    items.push({ id: `command:${command.label}`, section: "Commands", label: command.label, keys: command.keys ? shortcutLabel(command.keys) : "", icon: "terminal", disabled: Boolean(command.disabled), run: () => command.run() });
+  }
+  return items;
+}
+
+function openCommands(initialQuery = ">") {
+  if ($("dialog[open]") && !$("#commandDialog").open) return;
+  openQuickOpen({
+    dialog: $("#commandDialog"),
+    input: $("#commandSearch"),
+    list: $("#commandList"),
+    items: quickOpenItems,
+    icon: (name) => icons[name] || icons.info,
+    sectionOrder: ["Tables & views", "Functions", "Sequences", "Types", "Schemas", "Saved queries", "Connections", "Commands"],
+    initialQuery,
+    placeholder: "Search tables, queries, connections… Type > for commands",
+    emptyLimit: 6
+  });
+}
+
+async function openObjectDefinition(kind, oid, title, newTab = true) {
+  const connection = activeConnection();
+  if (!connection) return;
+  setBusy("Loading definition…");
+  try {
+    const { data } = await api("/api/object-ddl", { config: connectionConfig(connection), kind, oid });
+    if (newTab || activeSqlTab()?.sql?.trim()) createSqlTab(data.ddl, title);
+    else { $("#sqlEditor").value = data.ddl; saveActiveSqlTab(); showSqlMode(); }
+    setReady("Definition loaded");
+  } catch (error) {
+    setReady("Definition failed");
+    showToast(error.message, "error");
+  }
+}
+
+function bindFeatureEvents() {
+  setDialogIcons((name) => icons[name] || "");
+  $$(".tool-segmented button").forEach((button) => button.addEventListener("click", () => void showToolMode(button.dataset.tool)));
+  $("#transactionCommitButton").addEventListener("click", () => void endTransaction("COMMIT"));
+  $("#transactionRollbackButton").addEventListener("click", () => void endTransaction("ROLLBACK"));
+  $("#historySearch").addEventListener("input", renderHistory);
+  $("#filterSqlPreview").addEventListener("click", () => {
+    const sql = state.currentTable?.displaySql;
+    if (sql) createSqlTab(`${sql};`, `${state.currentTable.table} query`);
+  });
+  $("#connectionSort").addEventListener("change", () => {
+    state.settings = { ...state.settings, connectionSort: $("#connectionSort").value };
+    save(storageKeys.settings, state.settings);
+    renderConnections();
+  });
+  $("#historyStatusFilter").addEventListener("change", renderHistory);
+  for (const [id, option] of [["historyCaseToggle", "matchCase"], ["historyWordToggle", "wholeWord"], ["historyRegexToggle", "regex"]]) {
+    $("#" + id).addEventListener("click", (event) => {
+      historySearchOptions[option] = !historySearchOptions[option];
+      event.currentTarget.setAttribute("aria-pressed", String(historySearchOptions[option]));
+      renderHistory();
+    });
+  }
 }
 function handleWorkspaceKeydown(event) {
   if (event.isComposing || event.defaultPrevented) return;
@@ -7802,7 +8827,8 @@ function handleWorkspaceKeydown(event) {
   if (event.ctrlKey && event.key === "Tab") { event.preventDefault(); cycleWorkspaceTab(event.shiftKey ? -1 : 1); return; }
   if (mod) {
     let action = null;
-    if (key === "k") action = openCommands;
+    if (key === "k") action = () => openCommands(">");
+    else if (key === "4" || key === "5" || key === "6") action = () => { if (activeConnection()) void showToolMode({ 4: "diagram", 5: "processes", 6: "roles" }[key]); };
     else if (key === "t") action = event.shiftKey ? reopenSqlTab : createFocusedTab;
     else if (key === "w") action = closeFocusedTabOrWindow;
     else if (key === "/") action = () => $("#shortcutsDialog").showModal();
@@ -7811,7 +8837,9 @@ function handleWorkspaceKeydown(event) {
     else if (key === "2") action = showDataMode;
     else if (key === "3") action = showStructureMode;
     else if (key === "b") action = toggleSidebar;
-    else if (key === "p") action = () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").focus(); };
+    else if (key === "p" && event.shiftKey) action = () => { if (state.pendingEdits.length || state.pendingObjectDeletes.length) void commitEdits(state.pendingEdits, state.pendingObjectDeletes, { preview: true }); };
+    else if (key === "p") action = () => openCommands("");
+    else if (key === "z" && !event.shiftKey && workspaceMode() === "data" && !isTextEditingTarget(event.target) && state.pendingEdits.length) action = undoPendingEdit;
     else if (key === "l") action = event.shiftKey ? collapseAllRows : event.altKey ? formatSql : () => { showSqlMode(); $("#sqlEditor").focus(); };
     else if (key === "f") action = event.shiftKey ? () => { if (state.currentTable) { showDataMode(); toggleFilterBar(true, { ensureRow: true }); } } : focusContextSearch;
     else if (key === "s") action = saveCurrentContext;
@@ -7835,16 +8863,8 @@ function initWorkspaceUx() {
   }
   document.body.classList.toggle("sidebar-collapsed", Boolean(layout.collapsed));
   restoreSqlDrafts();
-  $("#commandButton").addEventListener("click", openCommands);
+  $("#commandButton").addEventListener("click", () => openCommands(""));
   $("#shortcutsButton").addEventListener("click", () => $("#shortcutsDialog").showModal());
-  $("#commandSearch").addEventListener("input", renderCommands);
-  $("#commandDialog").addEventListener("keydown", (event) => {
-    const buttons = $$("#commandList button:not(:disabled)");
-    const index = buttons.indexOf(document.activeElement);
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault(); buttons[(index + (event.key === "ArrowDown" ? 1 : -1) + buttons.length) % buttons.length]?.focus();
-    } else if (event.key === "Enter" && event.target === $("#commandSearch")) { event.preventDefault(); buttons[0]?.click(); }
-  });
   $("#shortcutsList").replaceChildren(...commandList().filter((command) => command.keys).map((command) => {
     const row = document.createElement("div"); row.className = "shortcut-row";
     const label = document.createElement("span"); label.textContent = command.label;
@@ -7853,6 +8873,8 @@ function initWorkspaceUx() {
   }));
   $("#cancelQueryButton").addEventListener("click", cancelCurrentQuery);
   $("#discardEditsButton").addEventListener("click", () => discardPendingEdits());
+  $("#undoEditButton").addEventListener("click", undoPendingEdit);
+  $("#previewEditsButton").addEventListener("click", () => void commitEdits(state.pendingEdits, state.pendingObjectDeletes, { preview: true }));
   $("#addRowButton").addEventListener("click", addEmptyRow);
   $("#deleteRowsButton").addEventListener("click", () => markSelectedRowsForDelete());
   $("#inspectRowButton").addEventListener("click", () => { const item = activeDataSelection()[0]; if (item) { state.inspectorOpen = true; renderRowInspector(item.row, item.rowIndex); } });

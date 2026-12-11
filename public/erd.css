@@ -1,0 +1,375 @@
+/* ER diagram panel. Every selector is scoped under .erd-panel. */
+.erd-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  background: var(--panel-2);
+  color: var(--text);
+  font-family: var(--sans);
+}
+
+.erd-panel .erd-toolbar {
+  display: flex;
+  flex: 0 0 48px;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.erd-panel .erd-schema {
+  flex: 0 1 auto;
+  width: auto;
+  max-width: 190px;
+  height: 32px;
+  padding: 0 8px;
+  border-color: var(--line);
+}
+
+.erd-panel .search-wrap.inline {
+  flex: 0 1 240px;
+  height: 32px;
+}
+
+.erd-panel .erd-match {
+  min-width: 44px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.erd-panel .erd-match.is-miss {
+  color: var(--danger);
+}
+
+.erd-panel .erd-zoom {
+  display: inline-flex;
+  align-items: center;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.erd-panel .erd-zoom .icon-button {
+  width: 30px;
+  height: 30px;
+}
+
+.erd-panel .erd-zoom-value {
+  min-width: 50px;
+  height: 30px;
+  padding: 0 4px;
+  border: 0;
+  border-inline: 1px solid var(--line);
+  background: transparent;
+  color: var(--text);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.erd-panel .erd-zoom-value:hover {
+  background: var(--soft);
+}
+
+.erd-panel .erd-count {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* Canvas */
+.erd-panel .erd-viewport {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  outline: none;
+  touch-action: none;
+  user-select: none;
+  background: radial-gradient(circle, #d3dbe2 1px, transparent 1.4px) 0 0 / 18px 18px, var(--panel-2);
+}
+
+.erd-panel .erd-viewport:focus-visible {
+  box-shadow: inset 0 0 0 2px var(--accent-soft);
+}
+
+.erd-panel.is-panning .erd-viewport,
+.erd-panel.is-dragging .erd-viewport {
+  cursor: grabbing;
+}
+
+.erd-panel .erd-world {
+  position: absolute;
+  top: 0;
+  left: 0;
+  transform-origin: 0 0;
+}
+
+.erd-panel .erd-world.is-moving {
+  will-change: transform;
+}
+
+.erd-panel .erd-world.is-animating {
+  transition: transform 260ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.erd-panel .erd-empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.erd-panel .erd-empty[hidden] {
+  display: none;
+}
+
+/* Relationship lines */
+.erd-panel .erd-lines {
+  position: absolute;
+  overflow: visible;
+  pointer-events: none;
+}
+
+.erd-panel .erd-rel {
+  transition: opacity 150ms ease;
+}
+
+.erd-panel .erd-rel-line {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.erd-panel .erd-rel-hit {
+  fill: none;
+  stroke: transparent;
+  stroke-width: 12;
+  pointer-events: stroke;
+  cursor: help;
+}
+
+.erd-panel .erd-rel:hover .erd-rel-line {
+  stroke: var(--muted);
+}
+
+.erd-panel .erd-rel.is-active .erd-rel-line {
+  stroke: var(--accent);
+  stroke-width: 2.25;
+}
+
+.erd-panel .erd-marker path,
+.erd-panel .erd-marker-active path {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.erd-panel .erd-marker-active path {
+  stroke: var(--accent);
+  stroke-width: 2;
+}
+
+/* Table cards */
+.erd-panel .erd-card {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: max-content;
+  min-width: 180px;
+  max-width: 340px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--panel);
+  box-shadow: 0 1px 2px #132d440d, 0 6px 18px #132d440b;
+  font-size: 12px;
+  line-height: 1.3;
+  transition: opacity 150ms ease, box-shadow 150ms ease, border-color 150ms ease;
+}
+
+.erd-panel .erd-card-head {
+  display: flex;
+  align-items: baseline;
+  padding: 7px 10px 6px;
+  border-top: 3px solid var(--accent);
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(var(--accent-soft), var(--panel) 85%);
+  cursor: grab;
+  white-space: nowrap;
+}
+
+.erd-panel .erd-card-schema {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.erd-panel .erd-card-name {
+  margin-right: 10px;
+  overflow: hidden;
+  font-weight: 650;
+  letter-spacing: -0.1px;
+  text-overflow: ellipsis;
+}
+
+.erd-panel .erd-badge {
+  margin-left: auto;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--soft);
+  color: var(--muted);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  translate: 0 -1px;
+}
+
+.erd-panel .erd-card.is-view .erd-card-head {
+  border-top-color: var(--warn);
+  background: linear-gradient(#fbf3e4, var(--panel) 85%);
+}
+
+.erd-panel .erd-card.is-view .erd-badge {
+  background: #f6ead3;
+  color: var(--warn);
+}
+
+.erd-panel .erd-card.is-ghost {
+  border: 1px dashed var(--line-strong);
+  background: #ffffffc0;
+  box-shadow: none;
+}
+
+.erd-panel .erd-card.is-ghost .erd-card-head {
+  border-top: 3px dashed var(--line-strong);
+  background: transparent;
+  color: var(--muted);
+}
+
+.erd-panel .erd-rows {
+  padding: 3px 0 4px;
+}
+
+.erd-panel .erd-row {
+  display: grid;
+  grid-template-columns: 13px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  height: 22px;
+  padding: 0 10px 0 8px;
+}
+
+.erd-panel .erd-row:hover {
+  background: var(--panel-2);
+}
+
+.erd-panel .erd-glyph {
+  display: inline-flex;
+  width: 13px;
+  height: 13px;
+}
+
+.erd-panel .erd-glyph svg {
+  width: 13px;
+  height: 13px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.erd-panel .erd-glyph.is-pk {
+  color: var(--warn);
+}
+
+.erd-panel .erd-glyph.is-fk {
+  color: var(--accent);
+}
+
+.erd-panel .erd-col-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.erd-panel .erd-glyph.is-pk + .erd-col-name {
+  font-weight: 600;
+}
+
+.erd-panel .erd-col-type {
+  max-width: 150px;
+  overflow: hidden;
+  padding-left: 8px;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.erd-panel .erd-null {
+  margin-left: 1px;
+  color: #9aa8b4;
+  font-style: normal;
+}
+
+.erd-panel .erd-more {
+  display: block;
+  width: 100%;
+  height: 22px;
+  margin-top: 2px;
+  padding: 0 10px 0 27px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: var(--panel-2);
+  color: var(--accent-strong);
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.erd-panel .erd-more:hover {
+  background: var(--accent-soft);
+}
+
+/* Search, focus and dimming */
+.erd-panel .erd-card.is-match {
+  border-color: var(--accent);
+}
+
+.erd-panel .erd-card.is-current {
+  z-index: 3;
+  box-shadow: 0 0 0 3px #14836340, 0 8px 24px #132d441f;
+}
+
+.erd-panel .erd-card.is-focus {
+  z-index: 2;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px #14836329, 0 10px 28px #132d4421;
+}
+
+.erd-panel .erd-world.has-focus .erd-card:not(.is-related),
+.erd-panel .erd-world.has-focus .erd-rel:not(.is-active) {
+  opacity: 0.25;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .erd-panel .erd-world.is-animating,
+  .erd-panel .erd-card,
+  .erd-panel .erd-rel {
+    transition: none;
+  }
+}

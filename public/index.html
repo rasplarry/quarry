@@ -7,6 +7,9 @@
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f8f8c'/%3E%3Ctext x='6' y='24' fill='white' font-size='24'%3EQ%3C/text%3E%3C/svg%3E" />
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workspace-theme.css" />
+    <link rel="stylesheet" href="/features.css" />
+    <link rel="stylesheet" href="/erd.css" />
+    <link rel="stylesheet" href="/admin.css" />
   </head>
   <body>
     <div class="app-shell">
@@ -49,9 +52,18 @@
             </div>
           </div>
 
-          <div class="search-wrap">
-            <span data-icon="search"></span>
-            <input id="connectionSearch" type="search" placeholder="Search connections" />
+          <div class="connection-search-row">
+            <div class="search-wrap">
+              <span data-icon="search"></span>
+              <input id="connectionSearch" type="search" placeholder="Search name, tag, host, group" />
+            </div>
+            <select id="connectionSort" aria-label="Sort connections" title="Sort connections">
+              <option value="manual">Manual</option>
+              <option value="name">Name</option>
+              <option value="tag">Tag</option>
+              <option value="driver">Driver</option>
+              <option value="recent">Recent</option>
+            </select>
           </div>
 
           <div class="connection-list" id="connectionList"></div>
@@ -93,6 +105,22 @@
               <span data-icon="trash"></span>
             </button>
           </div>
+          <div class="history-tools">
+            <div class="search-wrap">
+              <span data-icon="search"></span>
+              <input id="historySearch" type="search" placeholder="Search history" aria-label="Search history" />
+            </div>
+            <div class="history-search-options" role="group" aria-label="History search options">
+              <button type="button" class="mini-toggle" id="historyCaseToggle" aria-pressed="false" title="Match case">Aa</button>
+              <button type="button" class="mini-toggle" id="historyWordToggle" aria-pressed="false" title="Whole word">ab</button>
+              <button type="button" class="mini-toggle" id="historyRegexToggle" aria-pressed="false" title="Regular expression">.*</button>
+              <select id="historyStatusFilter" aria-label="Filter by status">
+                <option value="">All</option>
+                <option value="ok">Succeeded</option>
+                <option value="error">Failed</option>
+              </select>
+            </div>
+          </div>
           <div class="history-list" id="historyList"></div>
         </div>
 
@@ -108,7 +136,7 @@
           </div>
           <div class="search-wrap">
             <span data-icon="search"></span>
-            <input id="favoriteSearch" type="search" placeholder="Search favorites" />
+            <input id="favoriteSearch" type="search" placeholder="Search name, SQL, folder, keyword" />
           </div>
           <div class="favorite-list" id="favoriteList"></div>
         </div>
@@ -150,6 +178,35 @@
                 <textarea id="sqlGenerationSystemPrompt" spellcheck="false"></textarea>
               </label>
             </section>
+            <section class="settings-section" id="queryExecutionSettings">
+              <div class="settings-section-head">
+                <div>
+                  <strong>Query execution</strong>
+                  <p>Applies to every connection. Per-connection safe mode is in each connection's settings.</p>
+                </div>
+              </div>
+              <label class="check-row">
+                <input id="warnUnboundedWrites" type="checkbox" />
+                <span>Warn before UPDATE or DELETE without WHERE</span>
+              </label>
+              <label class="check-row">
+                <input id="continueOnError" type="checkbox" />
+                <span>Keep running the remaining statements after an error</span>
+              </label>
+              <label>
+                Query variables
+                <select id="variableSyntax">
+                  <option value="colon">:name</option>
+                  <option value="dollar-brace">${name}</option>
+                  <option value="mustache">{{name}}</option>
+                  <option value="off">Off</option>
+                </select>
+              </label>
+              <label>
+                History entries to keep
+                <input id="historyLimit" type="number" min="50" max="5000" step="50" />
+              </label>
+            </section>
             <label class="check-row">
               <input id="rememberSecrets" type="checkbox" />
               <span>Remember connection passwords locally</span>
@@ -169,6 +226,11 @@
             <button class="active" id="sqlModeButton">SQL</button>
             <button id="dataModeButton">Data</button>
             <button id="structureModeButton">Structure</button>
+          </div>
+          <div class="segmented tool-segmented" role="group" aria-label="Database tools">
+            <button id="diagramModeButton" data-tool="diagram" title="ER diagram (Cmd+4)" aria-label="ER diagram"><span data-icon="diagram"></span></button>
+            <button id="processModeButton" data-tool="processes" title="Processes (Cmd+5)" aria-label="Processes"><span data-icon="activity"></span></button>
+            <button id="rolesModeButton" data-tool="roles" title="Users and roles (Cmd+6)" aria-label="Users and roles"><span data-icon="users"></span></button>
           </div>
           <div class="toolbar-title" id="workspaceTitle">Query Editor</div>
           <div class="toolbar-actions">
@@ -194,6 +256,12 @@
               <span class="button-label">Run All</span>
             </button>
             <button class="danger-button" id="cancelQueryButton" type="button" title="Cancel running query (Cmd/Ctrl+.)" hidden>Stop</button>
+            <div class="transaction-pill" id="transactionPill" role="status" hidden>
+              <span class="transaction-dot" aria-hidden="true"></span>
+              <span id="transactionPillLabel">Transaction open</span>
+              <button type="button" id="transactionCommitButton">Commit</button>
+              <button type="button" id="transactionRollbackButton">Rollback</button>
+            </div>
             <button class="tool-button pending-only" id="commitButton" title="Commit table edits" aria-label="Commit table edits" disabled>
               <span data-icon="check"></span>
               <span class="button-label">Commit</span>
@@ -278,6 +346,10 @@
           </div>
           <div class="filter-bar" id="filterBar" hidden>
             <div class="filter-list" id="filterList"></div>
+            <button class="filter-sql-preview" id="filterSqlPreview" type="button" title="Open this query in a new SQL tab" hidden>
+              <span data-icon="code"></span>
+              <code id="filterSqlPreviewText"></code>
+            </button>
             <div class="filter-actions">
               <div class="filter-apply-group">
                 <button class="primary-button" id="applyFiltersButton" type="button" title="Apply checked filters with AND (Cmd+Enter)">
@@ -331,7 +403,9 @@
             <span id="pageInfo">Rows 0-0</span>
             <span id="pendingStatus" role="status">No pending changes</span>
             <div class="pager-actions">
+              <button class="tool-button" id="undoEditButton" type="button" title="Undo last pending edit (Cmd/Ctrl+Z)" aria-label="Undo last pending edit" disabled><span data-icon="undo"></span></button>
               <button class="tool-button" id="discardEditsButton" disabled>Discard</button>
+              <button class="tool-button" id="previewEditsButton" type="button" title="Preview the SQL that Save will run (Cmd/Ctrl+Shift+P)" disabled><span data-icon="code"></span>SQL</button>
               <button class="primary-button" id="applySelectedButton" type="button" disabled>
                 <span data-icon="save"></span>
                 Save
@@ -385,6 +459,8 @@
 
         <div class="workspace-resizer" id="workspaceResizer" title="Resize results"></div>
 
+        <section class="tool-pane" id="toolPane" hidden></section>
+
         <section class="results-pane">
           <div class="results-header">
             <div class="result-tabs" id="resultTabs"></div>
@@ -411,10 +487,10 @@
 
     <dialog id="commandDialog" class="command-dialog">
       <div class="dialog-card">
-        <div class="dialog-header"><h2>Commands</h2><button class="icon-button dialog-close" type="button" aria-label="Close commands"><span data-icon="x"></span></button></div>
-        <input id="commandSearch" type="search" placeholder="Find a command…" aria-label="Find a command" autocomplete="off" />
-        <div id="commandList" class="command-list"></div>
-        <p class="dialog-hint">↑ ↓ to navigate · Enter to run · Escape to close</p>
+        <div class="dialog-header"><h2>Go to anything</h2><button class="icon-button dialog-close" type="button" aria-label="Close search"><span data-icon="x"></span></button></div>
+        <input id="commandSearch" type="search" placeholder="Search tables, queries, connections… Type > for commands" aria-label="Search tables, queries, connections and commands" autocomplete="off" spellcheck="false" />
+        <div id="commandList" class="command-list" role="listbox" aria-label="Results"></div>
+        <p class="dialog-hint">↑ ↓ to move · Enter to open · ⌘Enter in a new tab · &gt; commands only · Esc to close</p>
       </div>
     </dialog>
     <dialog id="shortcutsDialog">
@@ -485,11 +561,67 @@
             Password
             <input id="connPassword" type="password" autocomplete="off" />
           </label>
-          <label class="check-row field-inline">
-            <input id="connSsl" type="checkbox" />
-            <span>Use SSL</span>
+          <label>
+            SSL mode
+            <select id="connSslMode">
+              <option value="disable">disable · no TLS</option>
+              <option value="allow">allow · TLS only if required</option>
+              <option value="prefer">prefer · try TLS first</option>
+              <option value="require">require · TLS, no verification</option>
+              <option value="verify-ca">verify-ca · check the CA</option>
+              <option value="verify-full">verify-full · check CA and host</option>
+            </select>
+          </label>
+          <label>
+            Group
+            <input id="connGroup" list="connectionGroupOptions" placeholder="No group" autocomplete="off" />
+            <datalist id="connectionGroupOptions"></datalist>
+          </label>
+          <label>
+            Safe mode
+            <select id="connSafeMode">
+              <option value="silent">Silent</option>
+              <option value="warn-write">Warn before writes</option>
+              <option value="warn-all">Warn before every query</option>
+              <option value="confirm-write">Re-authenticate writes</option>
+              <option value="confirm-all">Re-authenticate every query</option>
+            </select>
+          </label>
+          <label>
+            Status color
+            <span class="color-field">
+              <input id="connStatusColor" type="color" value="#0f8f8c" aria-label="Status color" />
+              <label class="check-row"><input id="connStatusColorSame" type="checkbox" checked /> <span>Same as tag</span></label>
+            </span>
           </label>
         </div>
+        <p class="field-hint" id="safeModeHint">Statements run without extra confirmation. Unbounded UPDATE/DELETE still warn.</p>
+
+        <details class="ssh-box advanced-box" id="connAdvanced">
+          <summary>
+            <span data-icon="lock"></span>
+            TLS certificates and startup SQL
+          </summary>
+          <div class="form-grid">
+            <label>
+              CA certificate path
+              <input id="connSslCaPath" placeholder="~/certs/root.crt" spellcheck="false" />
+            </label>
+            <label>
+              Client certificate path
+              <input id="connSslCertPath" placeholder="~/certs/client.crt" spellcheck="false" />
+            </label>
+            <label>
+              Client key path
+              <input id="connSslKeyPath" placeholder="~/certs/client.key" spellcheck="false" />
+            </label>
+          </div>
+          <label>
+            Startup SQL
+            <textarea id="connInitSql" spellcheck="false" placeholder="SET search_path TO app, public;&#10;SET statement_timeout = '30s';"></textarea>
+          </label>
+          <p class="field-hint">Runs after every new session is opened, before any query. A failing statement stops the connection.</p>
+        </details>
 
         <label class="url-import">
           Import URL
@@ -550,15 +682,21 @@
           </label>
         </details>
 
+        <ol class="diagnose-steps" id="connectionDiagnostics" aria-live="polite" hidden></ol>
+
         <div class="dialog-actions">
           <button class="tool-button" id="testConnectionButton" type="button">
             <span data-icon="plug"></span>
             Test
           </button>
           <span id="connectionFormStatus"></span>
-          <button class="primary-button" id="saveConnectionButton" type="submit">
+          <button class="tool-button" id="saveConnectionButton" type="submit" value="save">
             <span data-icon="save"></span>
             Save
+          </button>
+          <button class="primary-button" id="saveConnectConnectionButton" type="submit" value="connect">
+            <span data-icon="plug"></span>
+            Save &amp; Connect
           </button>
         </div>
       </form>
@@ -640,8 +778,32 @@
           File
           <input id="importFile" type="file" accept=".sql,.csv,.json,text/sql,text/csv,application/json" />
         </label>
+        <div class="import-sql-options" id="importSqlOptions" hidden>
+          <div class="import-preview">
+            <div class="import-preview-meta" id="importPreviewMeta"></div>
+            <pre id="importPreview" tabindex="0" aria-label="File preview"></pre>
+          </div>
+          <div class="import-option-row">
+            <fieldset class="import-error-mode">
+              <legend>When a statement fails</legend>
+              <label class="check-row"><input type="radio" name="importErrorMode" value="stop" checked /> <span>Stop</span></label>
+              <label class="check-row"><input type="radio" name="importErrorMode" value="continue" /> <span>Skip it and continue</span></label>
+            </fieldset>
+            <label class="check-row" id="importAtomicLabel">
+              <input id="importAtomic" type="checkbox" checked />
+              <span>All or nothing (one transaction)</span>
+            </label>
+          </div>
+        </div>
+        <div class="import-progress" id="importProgress" hidden>
+          <progress id="importProgressBar" max="1" value="0"></progress>
+          <span id="importProgressText"></span>
+        </div>
+        <ol class="import-errors" id="importErrors" hidden></ol>
         <div class="dialog-actions">
           <span id="importStatus"></span>
+          <button class="tool-button" id="openImportInEditorButton" type="button" hidden>Open in editor</button>
+          <button class="danger-button" id="cancelImportButton" type="button" hidden>Stop import</button>
           <button class="primary-button" id="runImportButton" type="submit">
             <span data-icon="upload"></span>
             Import
@@ -749,6 +911,10 @@
     <div class="favorite-menu connection-menu" id="favoriteMenu" hidden>
       <button type="button" data-action="rename">
         Rename
+      </button>
+      <button type="button" data-action="details">
+        <span data-icon="folder"></span>
+        Folder &amp; keywords…
       </button>
       <button type="button" data-action="copy">
         <span data-icon="copy"></span>
