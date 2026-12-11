@@ -11,8 +11,17 @@ type Body = Record<string, unknown>;
 type Flags = Record<string, boolean>;
 
 const TABLE_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"];
+const COLUMN_PRIVILEGES = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+const SEQUENCE_PRIVILEGES = ["USAGE", "SELECT", "UPDATE"];
 const SCHEMA_PRIVILEGES = ["USAGE", "CREATE"];
 const DATABASE_PRIVILEGES = ["CONNECT", "CREATE", "TEMPORARY"];
+const PG16 = 160000;
+const PG17 = 170000;
+
+async function serverVersion(client: Client): Promise<number> {
+  const result = await client.query("select current_setting('server_version_num')::int as version");
+  return result.rows[0].version;
+}
 
 function positiveInt(value: unknown, label: string): number {
   const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
@@ -76,26 +85,36 @@ async function signalBackend(client: Client, pid: number, fn: "pg_cancel_backend
 }
 
 async function listRoles(client: Client, body: Body) {
+  const version = await serverVersion(client);
   const me = await client.query(`
     select current_user::text as current_user, rolsuper, rolcreaterole from pg_roles where rolname = current_user
   `);
+  // A membership can be granted several times by different grantors (PG16+); show the union of their options.
   const roles = await client.query(`
     select
       r.rolname, r.rolsuper, r.rolinherit, r.rolcreaterole, r.rolcreatedb, r.rolcanlogin,
       r.rolreplication, r.rolbypassrls, r.rolconnlimit, r.rolvaliduntil,
-      array(
-        select distinct g.rolname::text from pg_auth_members m join pg_roles g on g.oid = m.roleid
-        where m.member = r.oid order by 1
-      ) as member_of
+      coalesce((
+        select json_agg(json_build_object('role', g.rolname, 'admin', x.admin, 'inherit', x.inherit, 'set', x.set) order by g.rolname)
+        from (
+          select m.roleid, bool_or(m.admin_option) as admin,
+            ${version >= PG16 ? "bool_or(m.inherit_option)" : "true"} as inherit, ${version >= PG16 ? "bool_or(m.set_option)" : "true"} as set
+          from pg_auth_members m where m.member = r.oid group by m.roleid
+        ) x join pg_roles g on g.oid = x.roleid
+      ), '[]'::json) as memberships
     from pg_roles r
     where $1 or r.rolname !~ '^pg_'
     order by r.rolname
   `, [body.includeSystem === true]);
+  const names = await client.query("select rolname::text as name from pg_roles order by rolname");
   const current = me.rows[0] || {};
   return {
     current_user: current.current_user,
     is_superuser: current.rolsuper === true,
     can_create_role: current.rolsuper === true || current.rolcreaterole === true,
+    server_version_num: version,
+    /** Every role, predefined pg_* roles included, for granting membership. */
+    role_names: names.rows.map((row) => row.name),
     roles: roles.rows
   };
 }
@@ -107,6 +126,8 @@ async function loadPrivileges(client: Client, role: string, schema: string) {
   if (!schemaRow.rows[0]) throw new Error(`Schema "${schema}" does not exist.`);
   const roleOid = roleRow.rows[0].oid;
   const schemaOid = schemaRow.rows[0].oid;
+  const version = await serverVersion(client);
+  const tablePrivileges = version >= PG17 ? [...TABLE_PRIVILEGES, "MAINTAIN"] : TABLE_PRIVILEGES;
   // direct = explicit ACL entries for this role (what GRANT/REVOKE toggles);
   // effective = has_*_privilege, which also counts membership, PUBLIC, ownership and superuser.
   const database = await client.query(`
@@ -128,13 +149,44 @@ async function loadPrivileges(client: Client, role: string, schema: string) {
     from pg_class c
     where c.relnamespace = $3::oid and c.relkind in ('r', 'p', 'v', 'm', 'f')
     order by c.relname
-  `, [roleOid, TABLE_PRIVILEGES, schemaOid]);
+  `, [roleOid, tablePrivileges, schemaOid]);
+  // Column ACLs start empty (NULL); has_column_privilege is also true when the whole table is granted.
+  const columns = await client.query(`
+    select c.relname as table_name, a.attname as name,
+      array(select distinct x.privilege_type from aclexplode(a.attacl) x where x.grantee = $1::oid) as direct,
+      array(select p from unnest($2::text[]) p where has_column_privilege($1::oid, c.oid, a.attnum, p)) as effective
+    from pg_attribute a join pg_class c on c.oid = a.attrelid
+    where c.relnamespace = $3::oid and c.relkind in ('r', 'p', 'v', 'm', 'f') and a.attnum > 0 and not a.attisdropped
+    order by c.relname, a.attnum
+  `, [roleOid, COLUMN_PRIVILEGES, schemaOid]);
+  const sequences = await client.query(`
+    select c.relname as name,
+      array(select distinct a.privilege_type from aclexplode(coalesce(c.relacl, acldefault('s', c.relowner))) a where a.grantee = $1::oid) as direct,
+      array(select p from unnest($2::text[]) p where has_sequence_privilege($1::oid, c.oid, p)) as effective
+    from pg_class c where c.relnamespace = $3::oid and c.relkind = 'S'
+    order by c.relname
+  `, [roleOid, SEQUENCE_PRIVILEGES, schemaOid]);
+  const functions = await client.query(`
+    select p.proname as name, pg_get_function_identity_arguments(p.oid) as args, p.prokind::text as kind,
+      array(select distinct a.privilege_type from aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a where a.grantee = $1::oid) as direct,
+      case when has_function_privilege($1::oid, p.oid, 'EXECUTE') then array['EXECUTE'] else array[]::text[] end as effective
+    from pg_proc p where p.pronamespace = $2::oid
+    order by p.proname, 2
+  `, [roleOid, schemaOid]);
   const describe = (row, names: string[]) => ({ name: row.name, direct: flags(row.direct, names), effective: flags(row.effective, names) });
+  const columnsByTable = new Map<string, unknown[]>();
+  for (const row of columns.rows) {
+    if (!columnsByTable.has(row.table_name)) columnsByTable.set(row.table_name, []);
+    columnsByTable.get(row.table_name).push(describe(row, COLUMN_PRIVILEGES));
+  }
   return {
     role,
+    server_version_num: version,
     database: describe(database.rows[0], DATABASE_PRIVILEGES),
     schema: describe(namespace.rows[0], SCHEMA_PRIVILEGES),
-    tables: tables.rows.map((row) => ({ ...describe(row, TABLE_PRIVILEGES), kind: row.kind }))
+    tables: tables.rows.map((row) => ({ ...describe(row, tablePrivileges), kind: row.kind, columns: columnsByTable.get(row.name) ?? [] })),
+    sequences: sequences.rows.map((row) => describe(row, SEQUENCE_PRIVILEGES)),
+    functions: functions.rows.map((row) => ({ ...describe(row, ["EXECUTE"]), args: row.args, kind: row.kind }))
   };
 }
 

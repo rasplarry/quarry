@@ -3375,8 +3375,8 @@ function setWorkspaceMode(mode) {
 
 const toolPanels = {
   diagram: { title: "ER Diagram", create: (root, ctx) => createDiagramPanel(root, ctx) },
-  processes: { title: "Processes", create: async (root, ctx) => (await import("./admin-panels")).createProcessPanel(root, ctx) },
-  roles: { title: "Users & Roles", create: async (root, ctx) => (await import("./admin-panels")).createRolesPanel(root, ctx) }
+  processes: { title: "Processes", create: async (root, ctx) => (await import("./admin/process-panel")).createProcessPanel(root, ctx) },
+  roles: { title: "Users & Roles", create: async (root, ctx) => (await import("./admin/roles-panel")).createRolesPanel(root, ctx) }
 };
 let activeTool = null;
 
