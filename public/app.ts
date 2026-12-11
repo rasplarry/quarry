@@ -3907,6 +3907,21 @@ async function readQuarryConnectionsPayload(rawPayload) {
   });
 }
 
+/** Startup SQL runs on every connect, so SQL that arrives in a file is shown and must be approved; otherwise it is dropped. */
+async function reviewImportedStartupSql(connections) {
+  const withSql = connections.filter((connection) => connection.initSql.trim());
+  if (!withSql.length) return connections;
+  const keep = await reviewDialog({
+    title: "Keep startup SQL from this file?",
+    subtitle: `${withSql.map((connection) => connection.name).join(", ")} will run this SQL every time ${withSql.length === 1 ? "it connects" : "they connect"}.`,
+    statements: withSql.flatMap((connection) => statementRanges(connection.initSql).filter((range) => range.hasCode).map((range) => range.text)),
+    reasons: ["Only keep startup SQL you recognise. Choose Cancel to import the connections without it."],
+    level: "warn",
+    confirmLabel: "Keep startup SQL"
+  });
+  return keep ? connections : connections.map((connection) => ({ ...connection, initSql: "" }));
+}
+
 async function importConnectionsFile(event) {
   const input = event.currentTarget;
   const file = input.files?.[0];
@@ -3930,8 +3945,9 @@ async function importConnectionsFile(event) {
       }
     }
 
-    const imported = rawConnections.map(importedConnectionFromRaw).filter(Boolean);
+    let imported = rawConnections.map(importedConnectionFromRaw).filter(Boolean);
     if (imported.length === 0) throw new Error("No connections found in this file.");
+    imported = await reviewImportedStartupSql(imported);
     if (imported.some((connection) => !canUpdateConnection(connection))) return;
 
     let added = 0;
@@ -6013,6 +6029,7 @@ async function previewImportFile() {
   $("#importPreview").textContent = content.length > 100000 ? `${content.slice(0, 100000)}\n\n… ${(content.length - 100000).toLocaleString()} more characters not shown` : content;
   $("#importStatus").textContent = importState.statements.length ? "Review the file, then import." : "No SQL statements found in this file.";
   $("#runImportButton").disabled = !importState.statements.length;
+  $("#importAtomic").dispatchEvent(new Event("change"));
 }
 
 function formatBytes(bytes) {
@@ -8158,6 +8175,15 @@ function bindEvents() {
   $("#importButton").addEventListener("click", openImportDialog);
   $("#importForm").addEventListener("submit", runImport);
   $("#importFile").addEventListener("change", () => void previewImportFile());
+  // Inside one transaction the first error aborts everything, so "skip and continue" only applies without it.
+  const syncImportErrorMode = () => {
+    const atomic = $("#importAtomic").checked && !$("#importAtomic").disabled;
+    const skip = document.querySelector('input[name="importErrorMode"][value="continue"]');
+    skip.disabled = atomic;
+    skip.closest("label").title = atomic ? "Turn off All or nothing to skip failing statements." : "";
+    if (atomic) document.querySelector('input[name="importErrorMode"][value="stop"]').checked = true;
+  };
+  $("#importAtomic").addEventListener("change", syncImportErrorMode);
   $("#importType").addEventListener("change", () => void previewImportFile());
   $("#openImportInEditorButton").addEventListener("click", () => {
     const file = $("#importFile").files?.[0];
@@ -8689,6 +8715,7 @@ function commandList() {
     { label: "Insert row using database defaults", keys: "⇧⌘N", run: addEmptyRow, disabled: !canInsertRows() },
     { label: "Undo last pending edit", keys: "⌘Z", run: undoPendingEdit, disabled: !state.pendingEdits.length },
     { label: "Preview SQL for pending changes", keys: "⇧⌘P", run: () => commitEdits(state.pendingEdits, state.pendingObjectDeletes, { preview: true }), disabled: !state.pendingEdits.length && !state.pendingObjectDeletes.length },
+    { label: "Import SQL, CSV or JSON file…", keys: "", run: openImportDialog, disabled: !activeConnection() },
     { label: "Collapse all expanded rows", keys: "⇧⌘L", run: collapseAllRows },
     { label: "Toggle sidebar", keys: "⌘B", run: toggleSidebar },
     { label: "New connection", keys: "⌥⌘N", run: () => openConnectionDialog() },

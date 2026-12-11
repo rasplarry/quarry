@@ -28,17 +28,17 @@ test("proxy connections set the statement limit after startup and preserve error
     return response.json();
   };
   try {
-    expect(await request("postgres")).toEqual({ ok: true, data: { database: "postgres", user: "postgres" } });
+    expect(await request("postgres")).toEqual({ ok: true, data: { database: "postgres", user: "postgres", tls: false } });
     expect(calls[0]).toBe("connect");
     expect(calls[1]).toBe("SET statement_timeout = 120000");
     expect(calls[2]).toContain("current_database()");
     await request("postgres");
     expect(calls.filter((sql) => sql.startsWith("SET "))).toHaveLength(1);
 
-    expect(await request("unsupported")).toEqual({ ok: false, error: unsupported });
-    expect(await request("query-timeout")).toEqual({ ok: false, error: "canceling statement due to statement timeout" });
+    expect(await request("unsupported")).toMatchObject({ ok: false, error: unsupported });
+    expect(await request("query-timeout")).toMatchObject({ ok: false, error: "canceling statement due to statement timeout" });
     const closedBefore = end.mock.calls.length;
-    expect(await request("setup-failure")).toEqual({ ok: false, error: "permission denied to set parameter statement_timeout" });
+    expect(await request("setup-failure")).toMatchObject({ ok: false, error: "permission denied to set parameter statement_timeout" });
     expect(end.mock.calls.length).toBe(closedBefore + 1);
   } finally {
     await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });

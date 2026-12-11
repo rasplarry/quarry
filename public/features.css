@@ -11,6 +11,10 @@
 .mini-toggle:focus-visible, .link-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 input.invalid { color: var(--danger); }
 
+/* Icons injected as raw SVG (dialogs, quick open) need the same stroke style as [data-icon] svg. */
+:is(.quarry-modal, .command-dialog) svg { stroke: currentColor; stroke-width: 1.8; fill: none; stroke-linecap: round; stroke-linejoin: round; }
+.quarry-modal .dialog-close svg, .quarry-modal .dialog-actions svg { width: 16px; height: 16px; }
+
 /* ---------- Modal dialogs (dialogs.ts) ---------- */
 .quarry-modal { width: min(560px, calc(100vw - 32px)); }
 .quarry-modal.review-modal { width: min(760px, calc(100vw - 32px)); }
@@ -36,6 +40,8 @@ input.invalid { color: var(--danger); }
 .review-banner.warn { color: #6f4706; background: #fdf4e3; border: 1px solid #f1dcb3; }
 .review-banner.danger { color: #8c2a2f; background: #fcecec; border: 1px solid #f0c9cb; font-weight: 550; }
 .review-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; max-height: min(46vh, 460px); overflow: auto; }
+.review-list > li { flex-shrink: 0; }
+.review-more { padding: 6px 2px; color: var(--muted); font-size: 12px; }
 .review-statement { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: white; }
 .review-statement.unbounded { border-color: #e7b9bc; box-shadow: inset 3px 0 var(--danger); }
 .review-statement .review-sql { border: 0; border-top: 1px solid var(--line); border-radius: 0; max-height: 160px; }
@@ -59,8 +65,8 @@ input.invalid { color: var(--danger); }
 
 .variables-grid { display: grid; grid-template-columns: minmax(80px, max-content) minmax(0, 1fr) auto; align-items: center; gap: 8px 12px; }
 .variable-name { font: 600 12px var(--mono); color: var(--accent-strong); }
-.variable-null { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font: 11px var(--mono); }
-.form-modal label { display: grid; gap: 6px; font-weight: 550; }
+.variable-null { display: inline-flex; flex-direction: row; align-items: center; gap: 5px; color: var(--muted); font: 11px var(--mono); }
+.form-modal label { gap: 6px; font-weight: 550; }
 
 /* ---------- Quick open (⌘P / ⌘K) ---------- */
 .command-dialog { width: min(680px, calc(100vw - 32px)); margin-top: 12vh; }
@@ -91,7 +97,7 @@ input.invalid { color: var(--danger); }
 @media (prefers-reduced-motion: reduce) { .transaction-dot, .review-auth input.input-error { animation: none; } }
 
 .workspace.has-status-color .toolbar { box-shadow: inset 0 3px var(--workspace-status, transparent); }
-.workspace[data-safe-mode^="confirm"] .toolbar-title::after { content: "Safe mode"; margin-left: 8px; padding: 1px 7px; border-radius: 99px; background: #fbe9ea; color: var(--danger); font-size: 10px; font-weight: 700; letter-spacing: .3px; text-transform: uppercase; vertical-align: 1px; }
+.workspace[data-safe-mode^="confirm"] .toolbar-title::before { content: "Safe"; margin-right: 8px; padding: 1px 7px; border-radius: 99px; background: #fbe9ea; color: var(--danger); font-size: 10px; font-weight: 700; letter-spacing: .3px; text-transform: uppercase; vertical-align: 1px; }
 
 /* ---------- Tool panes (ER diagram, processes, roles) ---------- */
 .workspace[data-mode="tool"] { grid-template-rows: var(--toolbar-height) minmax(0, 1fr); }
@@ -156,8 +162,12 @@ input.invalid { color: var(--danger); }
 
 /* ---------- Data grid: sort keys, filters, pending edits ---------- */
 .sort-mark { margin-left: 5px; padding: 0 4px; border-radius: 4px; background: var(--accent-soft); color: var(--accent-strong); font: 600 10px var(--mono); }
-.filter-row.raw-sql-filter input:not([type="checkbox"]) { font-family: var(--mono); font-size: 12px; flex: 3 1 260px; }
-.filter-sql-preview { display: flex; align-items: center; gap: 8px; width: 100%; margin: 6px 0 0; padding: 6px 10px; border: 1px dashed var(--line-strong); border-radius: 6px; background: var(--panel-2); color: var(--muted); text-align: left; cursor: pointer; }
+.filter-row.raw-sql-filter { grid-template-columns: 26px minmax(130px, 1fr) minmax(240px, 2.6fr) 34px; }
+.filter-row.raw-sql-filter input:not([type="checkbox"]) { font-family: var(--mono); font-size: 12px; }
+.data-pane { grid-template-columns: minmax(0, 1fr); }
+.filter-bar:has(.filter-sql-preview:not([hidden])) { flex-wrap: wrap; }
+.filter-sql-preview { order: 3; flex: 1 0 100%; min-width: 0; display: flex; align-items: center; gap: 8px; margin: 2px 0 0; padding: 6px 10px; border: 1px dashed var(--line-strong); border-radius: 6px; background: var(--panel-2); color: var(--muted); text-align: left; cursor: pointer; }
+.filter-sql-preview[hidden] { display: none; }
 .filter-sql-preview code { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 11px var(--mono); color: var(--code); }
 .filter-sql-preview svg { width: 14px; height: 14px; flex: 0 0 auto; }
 .filter-sql-preview:hover { border-color: var(--accent); color: var(--accent-strong); }
@@ -195,3 +205,4 @@ input.invalid { color: var(--danger); }
   .tool-segmented button { min-width: 32px; padding: 0 6px; }
   .transaction-pill #transactionPillLabel { display: none; }
 }
+.import-error-mode .check-row:has(input:disabled) { opacity: .5; cursor: not-allowed; }

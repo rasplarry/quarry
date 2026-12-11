@@ -151,6 +151,8 @@ function statementRow(statement: StatementAnalysis, index: number, total: number
   return row;
 }
 
+const reviewListLimit = 100;
+
 /** Shows the exact statements that are about to run. Resolves true when the user approves. */
 export function reviewDialog(options: ReviewOptions): Promise<boolean> {
   const statements = options.statements.map((statement) => (typeof statement === "string" ? analyzeStatement(statement) : statement));
@@ -182,7 +184,10 @@ export function reviewDialog(options: ReviewOptions): Promise<boolean> {
     }
 
     const list = element("ol", "review-list");
-    statements.forEach((statement, index) => list.append(statementRow(statement, index, count)));
+    // Large batches (imports) list the first rows plus every risky statement; Copy SQL has the full text.
+    const shown = statements.filter((statement, index) => index < reviewListLimit || statement.destructive || statement.unbounded.length);
+    statements.forEach((statement, index) => { if (shown.includes(statement)) list.append(statementRow(statement, index, count)); });
+    if (shown.length < count) list.append(element("li", "review-more", `…and ${(count - shown.length).toLocaleString()} more statements. Copy SQL to see all of them.`));
     card.append(list);
 
     const tools = element("div", "review-tools");

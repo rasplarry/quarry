@@ -263,9 +263,9 @@ export type SafeModePolicy = "silent" | "warn-all" | "warn-write" | "confirm-all
 export const safeModeLabels: Record<SafeModePolicy, string> = {
   "silent": "Silent",
   "warn-all": "Warn before every query",
-  "warn-write": "Warn before non-read queries",
+  "warn-write": "Warn before writes",
   "confirm-all": "Re-authenticate every query",
-  "confirm-write": "Re-authenticate non-read queries"
+  "confirm-write": "Re-authenticate writes"
 };
 
 export const safeModeRank: Record<SafeModePolicy, number> = {
