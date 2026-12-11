@@ -301,7 +301,7 @@ Final reminder:
 - Row search must use tables and columns.
 - Return one statement for single-action requests and multiple statements for explicit multi-action requests.`;
 
-function defaultSqlTab(sql = "select now();", title = "SQL 1") {
+function defaultSqlTab(sql = "select current_timestamp;", title = "SQL 1") {
   return {
     id: uid(),
     title,
@@ -1299,7 +1299,8 @@ function updateActiveDatabaseLabel() {
   const label = $("#activeDatabaseLabel");
   if (!label) return;
   const connection = activeConnection();
-  label.textContent = connection?.database || "Database";
+  const file = connection && engineOf(connection.type).file;
+  label.textContent = (file ? connection.database.split(/[\\/]/).pop() : connection?.database) || "Database";
   label.title = connection ? `Open database: ${connection.database}` : "Open database";
 }
 
@@ -6666,7 +6667,7 @@ function renderResults() {
   if (!result) {
     $("#resultMeta").textContent = "No results";
     const empty = document.createElement("div"); empty.className = "empty-state";
-    empty.textContent = activeConnection() ? "Run SQL with Cmd/Ctrl+Enter. Your draft is saved locally." : "Add a PostgreSQL connection to run queries. You can draft SQL now.";
+    empty.textContent = activeConnection() ? "Run SQL with Cmd/Ctrl+Enter. Your draft is saved locally." : "Add a connection to run queries. You can draft SQL now.";
     if (!activeConnection()) { const add = menuButton("New connection", () => openConnectionDialog()); add.className = "primary-button"; empty.append(document.createElement("br"), add); }
     body.append(empty); return;
   }
@@ -8763,7 +8764,7 @@ async function cancelCurrentQuery() {
   updateQueryControls();
   try {
     await api("/api/cancel-query", { config: connectionConfig(), queryId: tab.queryId });
-    showToast("Cancellation requested. Waiting for PostgreSQL to finish.");
+    showToast(`Cancellation requested. Waiting for ${engineOf(activeConnection()?.type).label} to finish.`);
   } catch (error) { showToast(error.message, "error"); }
   finally { tab.cancelling = false; updateQueryControls(); }
 }

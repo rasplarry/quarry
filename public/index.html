@@ -285,7 +285,7 @@
           <div class="sql-tab-bar" id="sqlTabBar"></div>
           <div class="sql-editor-wrap">
             <div class="sql-autocomplete-ghost" id="sqlAutocompleteGhost" aria-hidden="true"></div>
-            <textarea id="sqlEditor" spellcheck="false">select now();</textarea>
+            <textarea id="sqlEditor" spellcheck="false">select current_timestamp;</textarea>
           </div>
           <div class="sql-generation-review" id="sqlGenerationReview" hidden>
             <div class="sql-generation-head">
@@ -505,7 +505,7 @@
         <div class="dialog-header">
           <div>
             <h2 id="connectionDialogTitle">Connection</h2>
-            <p>PostgreSQL over direct TCP or SSH tunnel</p>
+            <p>PostgreSQL, MySQL and MariaDB over TCP or SSH; SQLite and DuckDB files</p>
           </div>
           <button class="icon-button dialog-close" type="button" aria-label="Close">
             <span data-icon="x"></span>
