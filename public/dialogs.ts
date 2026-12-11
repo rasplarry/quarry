@@ -1,4 +1,4 @@
-import { analyzeStatement, tokenizeSql, type StatementAnalysis } from "./sql-statements";
+import { analyzeSql, analyzeStatement, tokenizeSql, type StatementAnalysis } from "./sql-statements";
 
 /** Promise-based dialogs shared by the workspace: change review, confirmations and query variables. */
 
@@ -185,7 +185,11 @@ export function reviewDialog(options: ReviewOptions): Promise<boolean> {
 
     const list = element("ol", "review-list");
     // Only plain reads past the first rows are folded away: every statement that can change something is always listed.
-    const folded = statements.flatMap((statement, index) => (index >= reviewListLimit && (statement.kind === "read" || statement.kind === "empty") ? [index] : []));
+    const foldable = (statement: StatementAnalysis, index: number) => index >= reviewListLimit
+      && (statement.kind === "read" || statement.kind === "empty")
+      && !statement.destructive && !statement.unbounded.length
+      && analyzeSql(statement.text).length <= 1;
+    const folded = statements.flatMap((statement, index) => (foldable(statement, index) ? [index] : []));
     const foldedSet = new Set(folded);
     statements.forEach((statement, index) => { if (!foldedSet.has(index)) list.append(statementRow(statement, index, count)); });
     if (folded.length) {

@@ -1,6 +1,6 @@
 // @ts-nocheck
 import { valueText, sameValue, parseCellInput, rowsForExport, rowMatches, parseCsvRows } from "./grid-values";
-import { splitSqlStatements, statementAtCursor, statementRanges, statementRangeAtCursor, analyzeStatement, evaluateSafety, normalizeSafeMode, safeModeLabels, safeModeRank } from "./sql-statements";
+import { splitSqlStatements, statementAtCursor, statementRanges, statementRangeAtCursor, analyzeStatement, analyzeSql, evaluateSafety, normalizeSafeMode, safeModeLabels, safeModeRank } from "./sql-statements";
 import { findVariables, bindVariables, variableSyntaxLabels } from "./query-variables";
 import { setDialogIcons, confirmDialog, reviewDialog, variablesDialog, formDialog } from "./dialogs";
 import { openQuickOpen } from "./quick-open";
@@ -3907,6 +3907,15 @@ async function readQuarryConnectionsPayload(rawPayload) {
   });
 }
 
+const statementKindRank = { empty: 0, read: 1, session: 2, write: 3, ddl: 4 };
+
+/** One review entry for a multi-statement text: verbatim SQL, riskiest kind, any destructive or unbounded part. */
+function rawSqlAnalysis(sql) {
+  const parts = analyzeSql(sql);
+  const riskiest = parts.reduce((worst, part) => (statementKindRank[part.kind] > statementKindRank[worst.kind] ? part : worst), parts[0] || analyzeStatement(sql));
+  return { ...riskiest, text: sql, textStart: 0, destructive: parts.some((part) => part.destructive), unbounded: parts.flatMap((part) => part.unbounded) };
+}
+
 /** Startup SQL runs on every connect, so SQL that arrives in a file is shown and must be approved; otherwise it is dropped. */
 async function reviewImportedStartupSql(connections) {
   const withSql = connections.filter((connection) => connection.initSql.trim());
@@ -3914,8 +3923,8 @@ async function reviewImportedStartupSql(connections) {
   const keep = await reviewDialog({
     title: "Keep startup SQL from this file?",
     subtitle: `${withSql.map((connection) => connection.name).join(", ")} will run this SQL every time ${withSql.length === 1 ? "it connects" : "they connect"}.`,
-    // The server sends startup SQL verbatim, so review the raw text rather than our split of it.
-    statements: withSql.map((connection) => connection.initSql),
+    // The server sends startup SQL verbatim: show the raw text, judged by its riskiest statement.
+    statements: withSql.map((connection) => rawSqlAnalysis(connection.initSql)),
     reasons: ["Only keep startup SQL you recognise. Choose Cancel to import the connections without it."],
     level: "warn",
     confirmLabel: "Keep startup SQL"
