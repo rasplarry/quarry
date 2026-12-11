@@ -5,6 +5,7 @@ import { findVariables, bindVariables, variableSyntaxLabels } from "./query-vari
 import { setDialogIcons, confirmDialog, reviewDialog, variablesDialog, formDialog } from "./dialogs";
 import { openQuickOpen } from "./quick-open";
 import { createDiagramPanel } from "./erd";
+import { engineOf, unsupportedReason, buildFilterWhere, inlineParameters, orderByClause, normalizeSorts } from "./engines";
 
 const storageKeys = {
   connections: "local-db-studio:connections",
@@ -1315,11 +1316,20 @@ function connectionSslMode(connection) {
   return connection?.ssl ? "require" : "disable";
 }
 
+/** Where a connection points: the file for file engines, user@host/database for servers. */
+function connectionAddress(connection) {
+  const engine = engineOf(connection.type);
+  if (engine.file) return connection.database || `${engine.label} file`;
+  return `${connection.user}@${connection.host}/${connection.database || ""}`;
+}
+
 function connectionConfig(connection = activeConnection()) {
   if (!connection) return null;
+  const engine = engineOf(connection.type);
   return {
+    type: engine.id,
     host: connection.host,
-    port: Number(connection.port || 5432),
+    port: Number(connection.port || engine.defaultPort || 5432),
     database: connection.database,
     user: connection.user,
     password: connection.password || "",
@@ -2127,78 +2137,36 @@ function saveActiveTabState() {
   persistTableFilterState(tab.schema, tab.table, tab.filters, tab.filterJoin);
 }
 
+/** The SQL dialect of the active connection's engine: quoting, literals and filters match what the server runs. */
+function activeDialect() {
+  return engineOf(activeConnection()?.type).dialect;
+}
+
 function quoteIdentJs(value) {
-  return `"${String(value).replaceAll('"', '""')}"`;
+  return activeDialect().quoteIdent(String(value));
 }
 
 function quoteLiteralJs(value) {
-  return `'${String(value).replaceAll("'", "''")}'`;
+  return activeDialect().literal(String(value));
 }
 
 function qualifiedJs(schema, name) {
   return `${quoteIdentJs(schema)}.${quoteIdentJs(name)}`;
 }
 
-function filterValueListSql(value) {
-  return String(value || "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean)
-    .map(quoteLiteralJs)
-    .join(", ");
-}
-
-function filterToSql(filter) {
-  if (!filter?.enabled || !filter.column || !filter.operator) return "";
-  if (filter.column === "__sql__") return String(filter.value || "").trim();
-  if (filter.column === "__any__") return `_q::text ${String(filter.operator).startsWith("NOT") ? "NOT ILIKE" : "ILIKE"} ${quoteLiteralJs(`%${filter.value ?? ""}%`)}`;
-  const column = quoteIdentJs(filter.column);
-  const value = filter.value ?? "";
-  const value2 = filter.value2 ?? "";
-  switch (filter.operator) {
-    case "IN":
-    case "NOT IN":
-      return `${column} ${filter.operator} (${filterValueListSql(value) || "NULL"})`;
-    case "IS NULL":
-    case "IS NOT NULL":
-      return `${column} ${filter.operator}`;
-    case "BETWEEN":
-    case "NOT BETWEEN":
-      return `${column} ${filter.operator} ${quoteLiteralJs(value)} AND ${quoteLiteralJs(value2)}`;
-    case "CONTAINS":
-      return `${column}::text LIKE ${quoteLiteralJs(`%${value}%`)}`;
-    case "NOT CONTAINS":
-      return `${column}::text NOT LIKE ${quoteLiteralJs(`%${value}%`)}`;
-    case "CONTAINS_CI":
-      return `${column}::text ILIKE ${quoteLiteralJs(`%${value}%`)}`;
-    case "NOT_CONTAINS_CI":
-      return `${column}::text NOT ILIKE ${quoteLiteralJs(`%${value}%`)}`;
-    case "PREFIX":
-      return `${column}::text LIKE ${quoteLiteralJs(`${value}%`)}`;
-    case "SUFFIX":
-      return `${column}::text LIKE ${quoteLiteralJs(`%${value}`)}`;
-    case "PREFIX_CI":
-      return `${column}::text ILIKE ${quoteLiteralJs(`${value}%`)}`;
-    case "SUFFIX_CI":
-      return `${column}::text ILIKE ${quoteLiteralJs(`%${value}`)}`;
-    default:
-      return `${column} ${filter.operator || "="} ${quoteLiteralJs(value)}`;
-  }
-}
-
+/** The statement the grid runs for this page, with filter values inlined, as the server builds it. */
 function tableQueryPreview(schema, table, offset, tab = activeTableTab()) {
-  const joinMode = activeQueryFilterJoinForTab(tab);
-  const joiner = joinMode === "or" ? " OR " : " AND ";
-  const where = activeQueryFiltersForTab(tab)
-    .map(filterToSql)
-    .filter(Boolean)
-    .map((clause) => `(${clause})`)
-    .join(joiner);
-  const sorts = tab?.sorts ?? (tab?.sort ? [tab.sort] : []);
-  const sort = sorts.length
-    ? ` ORDER BY ${sorts.map((item) => `${quoteIdentJs(item.column)} ${String(item.direction).toUpperCase()}${item.direction === "desc" ? " NULLS LAST" : " NULLS FIRST"}`).join(", ")}`
-    : "";
-  return `SELECT * FROM ${qualifiedJs(schema, table)} AS _q${where ? ` WHERE ${where}` : ""}${sort} LIMIT ${pageSize} OFFSET ${Math.max(Number(offset) || 0, 0)};`;
+  const dialect = activeDialect();
+  const values = [];
+  let where = "";
+  try {
+    const columns = (catalogTableInfo(schema, table)?.columns || []).map((column) => column.name);
+    where = inlineParameters(dialect, buildFilterWhere(dialect, activeQueryFiltersForTab(tab), values, activeQueryFilterJoinForTab(tab), columns), values);
+  } catch {
+    // An unbalanced SQL filter is reported by the server when the page loads.
+  }
+  const order = orderByClause(dialect, normalizeSorts(tab?.sorts, tab?.sort));
+  return `SELECT * FROM ${qualifiedJs(schema, table)} AS _q${where ? ` ${where}` : ""}${order ? ` ${order}` : ""} LIMIT ${pageSize} OFFSET ${Math.max(Number(offset) || 0, 0)};`;
 }
 
 function setRowInspectorVisible(visible) {
@@ -2620,7 +2588,7 @@ function renderConnections() {
     const tagNode = button.querySelector(".connection-tag");
     tagNode.textContent = tag;
     applyTagStyle(tagNode, tag, connection.tagColor);
-    button.querySelector(".connection-subtitle").textContent = `${connection.user}@${connection.host}/${connection.database}`;
+    button.querySelector(".connection-subtitle").textContent = connectionAddress(connection);
     button.style.setProperty("--connection-status", connectionStatusColor(connection));
     if (normalizeSafeMode(connection.safeMode) !== "silent") button.querySelector(".connection-name-row").insertAdjacentHTML("beforeend", `<span class="connection-safe" title="${escapeHtml(safeModeLabels[normalizeSafeMode(connection.safeMode)])}">${icons.lock}</span>`);
     if (grouped && connection.group) button.classList.add("in-group");
@@ -3432,6 +3400,8 @@ async function applyReviewedSql(request) {
 async function showToolMode(tool) {
   const config = toolPanels[tool];
   if (!config) return;
+  const reason = unsupportedReason(activeConnection()?.type, tool);
+  if (reason) { showToast(reason, "error"); return; }
   if (!canLeaveStructure()) return;
   setWorkspaceMode("tool");
   activeTool = tool;
@@ -3468,7 +3438,30 @@ async function showToolMode(tool) {
 
 /** Tells open tool panels that the connection, database or catalog changed. */
 function refreshToolPanels() {
-  if (activeTool && workspaceMode() === "tool") void toolPanels[activeTool].instance?.refresh();
+  updateEngineControls();
+  if (!activeTool || workspaceMode() !== "tool") return;
+  if (unsupportedReason(activeConnection()?.type, activeTool)) showSqlMode();
+  else void toolPanels[activeTool].instance?.refresh();
+}
+
+/** Marks the controls the active engine cannot use, with the reason as their tooltip. A click shows the reason. */
+function updateEngineControls() {
+  const type = activeConnection()?.type;
+  for (const button of $$(".tool-segmented button[data-tool]")) {
+    const reason = unsupportedReason(type, button.dataset.tool);
+    button.classList.toggle("unsupported", Boolean(reason));
+    button.setAttribute("aria-disabled", reason ? "true" : "false");
+    button.dataset.baseTitle ||= button.title;
+    button.title = reason || button.dataset.baseTitle;
+  }
+  const structureReason = unsupportedReason(type, "structureEdit");
+  for (const selector of ["#addStructureColumnButton", "#addStructureIndexButton"]) {
+    const button = $(selector);
+    if (!button) continue;
+    button.disabled = Boolean(structureReason);
+    button.dataset.baseTitle ||= button.title || "";
+    button.title = structureReason || button.dataset.baseTitle;
+  }
 }
 
 function showSqlMode() {
@@ -3562,11 +3555,13 @@ function openConnectionDialog(connection = null) {
   $("#connName").value = connection?.name || "";
   $("#connTag").value = normalizeTag(connection?.tag);
   $("#connTagColor").value = tagColor(connection?.tag, connection?.tagColor);
-  $("#connType").value = connection?.type || "postgres";
+  const engine = engineOf(connection?.type);
+  $("#connType").value = engine.id;
+  $("#connType").dataset.previous = engine.id;
   $("#connHost").value = connection?.host || "localhost";
-  $("#connPort").value = connection?.port || 5432;
-  $("#connDatabase").value = connection?.database || "postgres";
-  $("#connUser").value = connection?.user || "postgres";
+  $("#connPort").value = connection?.port || engine.defaultPort || 5432;
+  $("#connDatabase").value = connection ? connection.database || "" : engine.defaultDatabase || "";
+  $("#connUser").value = connection ? connection.user || "" : engine.defaultUser || "";
   $("#connPassword").value = connection?.password || "";
   $("#connSslMode").value = connectionSslMode(connection);
   $("#connSslCaPath").value = connection?.sslCaPath || "";
@@ -3594,21 +3589,61 @@ function openConnectionDialog(connection = null) {
   $("#sshPassphrase").value = connection?.ssh?.passphrase || "";
   $("#connectionFormStatus").textContent = "";
   setConnectionTestButton();
+  applyConnectionTypeFields();
   $("#connectionDialog").showModal();
 }
 
+/**
+ * Shows only the fields the chosen engine uses. File engines get a file path instead of host, user, TLS and SSH;
+ * hidden inputs are disabled so the browser does not validate them. Switching engines swaps untouched defaults.
+ */
+function applyConnectionTypeFields() {
+  const select = $("#connType");
+  const engine = engineOf(select.value);
+  const previous = engineOf(select.dataset.previous);
+  select.dataset.previous = engine.id;
+  if (previous.id !== engine.id) {
+    const swap = (selector, from, to) => {
+      const input = $(selector);
+      if (String(input.value) === String(from ?? "")) input.value = to ?? "";
+    };
+    swap("#connPort", previous.defaultPort, engine.defaultPort);
+    swap("#connUser", previous.defaultUser, engine.defaultUser);
+    if (previous.file !== engine.file) $("#connDatabase").value = engine.file ? "" : engine.defaultDatabase || "";
+    else swap("#connDatabase", previous.defaultDatabase, engine.defaultDatabase);
+  }
+  for (const field of $$("#connectionForm [data-server-field]")) {
+    field.hidden = engine.file;
+    for (const input of field.querySelectorAll("input, select, textarea, button")) input.disabled = engine.file;
+  }
+  const database = $("#connDatabase");
+  $("#connDatabaseLabel").textContent = engine.file ? `${engine.label} file` : engine.id === "postgres" ? "Database" : "Database (optional)";
+  database.placeholder = engine.file ? `~/data/app${engine.fileExtensions[0]}` : "";
+  database.required = engine.id === "postgres" || engine.file;
+  $("#chooseDatabaseFileButton").hidden = !(engine.file && window.desktopApi?.chooseDatabaseFile);
+  $("#connAdvancedTitle").textContent = engine.file ? "Startup SQL" : "TLS certificates and startup SQL";
+  $("#connInitSql").placeholder = engine.file ? (engine.id === "sqlite" ? "PRAGMA foreign_keys = ON;" : "SET threads = 4;")
+    : engine.id === "postgres" ? "SET search_path TO app, public;\nSET statement_timeout = '30s';" : "SET SESSION sql_mode = 'STRICT_ALL_TABLES';";
+  const hint = $("#connFileHint");
+  hint.hidden = !engine.file;
+  hint.textContent = engine.file
+    ? `The full path of a ${engine.fileExtensions.filter((extension) => extension !== ".parquet").join(", ")} file${engine.id === "duckdb" ? ", or a .parquet file to browse read-only" : ""}. Test offers to create a file that does not exist yet.`
+    : "";
+}
+
 function readConnectionForm() {
+  const file = engineOf($("#connType").value).file;
   return {
     id: $("#connectionForm").dataset.id || uid(),
     name: $("#connName").value.trim(),
     tag: normalizeTag($("#connTag").value),
     tagColor: $("#connTagColor").value || tagColor($("#connTag").value),
-    type: $("#connType").value,
+    type: engineOf($("#connType").value).id,
     host: $("#connHost").value.trim(),
-    port: Number($("#connPort").value || 5432),
+    port: Number($("#connPort").value || engineOf($("#connType").value).defaultPort || 5432),
     database: $("#connDatabase").value.trim(),
     user: $("#connUser").value.trim(),
-    password: $("#connPassword").value,
+    password: file ? "" : $("#connPassword").value,
     ssl: $("#connSslMode").value !== "disable",
     sslMode: $("#connSslMode").value,
     sslCaPath: $("#connSslCaPath").value.trim(),
@@ -3619,7 +3654,7 @@ function readConnectionForm() {
     safeMode: normalizeSafeMode($("#connSafeMode").value),
     statusColor: $("#connStatusColorSame").checked ? "" : $("#connStatusColor").value,
     ssh: {
-      enabled: $("#sshEnabled").checked,
+      enabled: !file && $("#sshEnabled").checked,
       host: $("#sshHost").value.trim(),
       port: Number($("#sshPort").value || 22),
       username: $("#sshUser").value.trim(),
@@ -3680,11 +3715,20 @@ async function runConnectionDiagnostics() {
   list.hidden = false;
   list.replaceChildren(diagnoseStep({ label: "Connecting", status: "running", detail: "" }));
   try {
-    const { data } = await api("/api/diagnose-connection", { config: connectionConfig(readConnectionForm()) }, { timeoutMs: connectionTimeoutMs + 5000, timeoutMessage: "The connection test timed out." });
+    const form = readConnectionForm();
+    const engine = engineOf(form.type);
+    const diagnose = (extra = {}) => api("/api/diagnose-connection", { config: { ...connectionConfig(form), ...extra } }, { timeoutMs: connectionTimeoutMs + 5000, timeoutMessage: "The connection test timed out." });
+    let { data } = await diagnose();
+    if (!data.success && engine.file && data.code === "ENOENT" && await confirmDialog({
+      title: `Create a new ${engine.label} database?`,
+      message: `${form.database} does not exist yet. Quarry can create an empty database file there.`,
+      confirmLabel: "Create file"
+    })) ({ data } = await diagnose({ createFile: true }));
     list.replaceChildren(...data.steps.map(diagnoseStep));
     if (data.success) {
       const server = data.server || {};
-      status.textContent = `Connected as ${server.user} · ${server.server_version ? `PostgreSQL ${server.server_version}` : ""}${server.tls ? ` · ${server.tls}` : " · no TLS"} · ${server.latencyMs ?? "?"} ms`;
+      const where = engine.file ? "" : `${server.tls ? ` · ${server.tls === true ? "TLS" : server.tls}` : " · no TLS"}`;
+      status.textContent = `${engine.file ? `Opened ${server.database}` : `Connected as ${server.user}`} · ${engine.label} ${server.server_version || ""}${where} · ${server.latencyMs ?? "?"} ms`;
       status.className = "status-ok";
       setConnectionTestButton("Connected", "success");
     } else {
@@ -3866,11 +3910,11 @@ function importedConnectionFromRaw(raw) {
     name: String(raw.name || raw.host || "Imported connection").trim() || "Imported connection",
     tag: normalizeTag(raw.tag),
     tagColor: normalizeHexColor(raw.tagColor) || tagColor(raw.tag),
-    type: raw.type === "postgres" ? "postgres" : "postgres",
+    type: engineOf(raw.type).id,
     host: String(raw.host || "localhost").trim(),
-    port: Number(raw.port || 5432),
-    database: String(raw.database || "postgres").trim(),
-    user: String(raw.user || "postgres").trim(),
+    port: Number(raw.port || engineOf(raw.type).defaultPort || 5432),
+    database: String(raw.database ?? engineOf(raw.type).defaultDatabase ?? "").trim(),
+    user: String(raw.user || engineOf(raw.type).defaultUser || "").trim(),
     password: String(raw.password || ""),
     ssl: Boolean(raw.ssl),
     sslMode: sslModeValues.includes(raw.sslMode) ? raw.sslMode : (raw.ssl ? "require" : "disable"),
@@ -4017,12 +4061,14 @@ function deleteConnection(connection) {
 function importConnectionUrl() {
   try {
     const url = new URL($("#connUrl").value.trim());
-    if (!["postgres:", "postgresql:"].includes(url.protocol)) {
-      throw new Error("Only PostgreSQL URLs are supported right now.");
-    }
+    const type = { "postgres:": "postgres", "postgresql:": "postgres", "mysql:": "mysql", "mariadb:": "mariadb" }[url.protocol];
+    if (!type) throw new Error("Paste a postgresql://, mysql:// or mariadb:// URL.");
+    const engine = engineOf(type);
+    $("#connType").value = type;
+    applyConnectionTypeFields();
     $("#connHost").value = url.hostname || "localhost";
-    $("#connPort").value = url.port || 5432;
-    $("#connDatabase").value = decodeURIComponent(url.pathname.replace(/^\//, "")) || "postgres";
+    $("#connPort").value = url.port || engine.defaultPort;
+    $("#connDatabase").value = decodeURIComponent(url.pathname.replace(/^\//, "")) || engine.defaultDatabase || "";
     $("#connUser").value = decodeURIComponent(url.username || "");
     $("#connPassword").value = decodeURIComponent(url.password || "");
     const sslMode = url.searchParams.get("sslmode");
@@ -4037,7 +4083,7 @@ function importConnectionUrl() {
     if (!$("#connName").value.trim()) {
       $("#connName").value = `${url.hostname}/${$("#connDatabase").value}`;
     }
-    showToast(`Imported ${$("#connUser").value || "user"}@${url.hostname}:${url.port || 5432}/${$("#connDatabase").value} · sslmode ${$("#connSslMode").value}.`);
+    showToast(`Imported ${engine.label} ${$("#connUser").value || "user"}@${url.hostname}:${url.port || engine.defaultPort}/${$("#connDatabase").value} · sslmode ${$("#connSslMode").value}.`);
   } catch (error) {
     showToast(error.message, "error");
   }
@@ -4133,7 +4179,7 @@ function renderDatabaseList() {
     if (openButton) openButton.disabled = true;
     return;
   }
-  const items = (state.databaseDialog.items || []).filter((item) => item.name.toLowerCase().includes(search));
+  const items = (state.databaseDialog.items || []).filter((item) => (item.label || item.name).toLowerCase().includes(search));
   if (items.length === 0) {
     list.innerHTML = '<div class="empty-state">No databases found.</div>';
     if (openButton) openButton.disabled = true;
@@ -4149,7 +4195,8 @@ function renderDatabaseList() {
       <span class="grow"></span>
       <span class="database-meta"></span>
     `;
-    button.querySelector(".grow").textContent = item.name;
+    button.querySelector(".grow").textContent = item.label || item.name;
+    button.title = item.name;
     button.querySelector(".database-meta").textContent = item.size || "";
     button.addEventListener("click", () => {
       state.databaseDialog.selected = item.name;
@@ -4174,7 +4221,8 @@ async function switchDatabase(databaseName) {
   state.mutationBusy = true;
   updateQueryControls();
   $("#openSelectedDatabaseButton").disabled = true;
-  setBusy(`Opening ${databaseName}…`);
+  const databaseLabel = engineOf(connection.type).file ? databaseName.split(/[\\/]/).pop() : databaseName;
+  setBusy(`Opening ${databaseLabel}…`);
   try {
     const response = await api("/api/test-connection", { config: connectionConfig({ ...connection, database: databaseName }) }, { timeoutMs: connectionTimeoutMs });
     if (activeConnectionTab() !== owner) return;
@@ -4183,13 +4231,13 @@ async function switchDatabase(databaseName) {
     saveConnections();
     resetActiveDatabaseWorkspace();
     restoreSqlDrafts();
-    owner.status = `${response.data.user}@${databaseName}`;
+    owner.status = `${response.data.user}@${response.data.database || databaseName}`;
     $("#connectionState").textContent = owner.status;
     $("#databaseDialog").close();
     await refreshSchema({ rethrow: true });
     saveActiveConnectionTabState();
     renderConnections(); renderConnectionTabs();
-    showToast(`Opened database ${databaseName}.`);
+    showToast(`Opened database ${databaseLabel}.`);
   } catch (error) { setReady("Database switch failed"); showToast(error.message, "error"); }
   finally { state.mutationBusy = false; updateQueryControls(); renderDatabaseList(); }
 }
@@ -4197,14 +4245,15 @@ async function switchDatabase(databaseName) {
 async function createDatabaseFromDialog() {
   const connection = activeConnection();
   if (!connection) return;
-  const name = prompt("New database name");
+  const engine = engineOf(connection.type);
+  const name = prompt(engine.file ? `New ${engine.label} file name (created next to the open file)` : "New database name");
   if (!name?.trim()) return;
   try {
-    await api("/api/create-database", { config: connectionConfig(connection), database: name.trim() });
-    showToast(`Created database ${name.trim()}.`);
+    const created = (await api("/api/create-database", { config: connectionConfig(connection), database: name.trim() })).data;
+    showToast(`Created database ${created?.label || name.trim()}.`);
     const response = await api("/api/databases", { config: connectionConfig(connection) });
     state.databaseDialog.items = response.data || [];
-    state.databaseDialog.selected = name.trim();
+    state.databaseDialog.selected = created?.name || name.trim();
     state.databaseDialog.loading = false;
     renderDatabaseList();
   } catch (error) {
@@ -4223,6 +4272,12 @@ function openSchemaCreateMenu(anchor) {
   };
   menu.style.top = `${state.schemaCreateMenuPosition.top}px`;
   menu.style.left = `${state.schemaCreateMenuPosition.left}px`;
+  const type = activeConnection()?.type;
+  for (const button of menu.querySelectorAll("button[data-action]")) {
+    const reason = unsupportedReason(type, draftFeatures[button.dataset.action]);
+    button.disabled = Boolean(reason);
+    button.title = reason;
+  }
   menu.hidden = !shouldOpen;
 }
 
@@ -4231,14 +4286,21 @@ function closeSchemaCreateMenu() {
   if (menu) menu.hidden = true;
 }
 
+/** New-object drafts that need an engine feature. */
+const draftFeatures = { "materialized-view": "materializedViews", function: "functions" };
+const draftPrimaryKeys = { postgres: "uuid PRIMARY KEY", sqlite: "INTEGER PRIMARY KEY", duckdb: "INTEGER PRIMARY KEY", mysql: "INT AUTO_INCREMENT PRIMARY KEY", mariadb: "INT AUTO_INCREMENT PRIMARY KEY" };
+
 function createObjectDraft(type) {
+  const engine = engineOf(activeConnection()?.type);
+  const reason = unsupportedReason(engine.id, draftFeatures[type]);
+  if (reason) { showToast(reason, "error"); closeSchemaCreateMenu(); return; }
   const schema = state.selectedSchema || state.schemas[0]?.name || "public";
   const templates = {
-    table: `CREATE TABLE ${quoteIdentJs(schema)}.new_table (\n  id uuid PRIMARY KEY\n);`,
+    table: `CREATE TABLE ${quoteIdentJs(schema)}.new_table (\n  id ${draftPrimaryKeys[engine.id]}\n);`,
     view: `CREATE VIEW ${quoteIdentJs(schema)}.new_view AS\nSELECT 1 AS value;`,
     "materialized-view": `CREATE MATERIALIZED VIEW ${quoteIdentJs(schema)}.new_materialized_view AS\nSELECT 1 AS value;`,
     function: `CREATE OR REPLACE FUNCTION ${quoteIdentJs(schema)}.new_function()\nRETURNS void\nLANGUAGE plpgsql\nAS $$\nBEGIN\n  -- TODO\nEND;\n$$;`,
-    schema: "CREATE SCHEMA new_schema;",
+    schema: engine.id === "sqlite" ? "ATTACH DATABASE '/full/path/other.sqlite' AS other;" : "CREATE SCHEMA new_schema;",
     group: "-- Groups are a TablePlus workspace concept. Use schemas or connection favorites in Quarry."
   };
   createSqlTab(templates[type] || templates.table, `New ${type}`);
@@ -5133,13 +5195,21 @@ function openDeleteOptionsDialog(source) {
   $("#deleteOptionsSubtitle").textContent = isObject
     ? `${selectedCount} selected object${selectedCount === 1 ? "" : "s"} will be marked for drop.`
     : `${selectedCount} selected row${selectedCount === 1 ? "" : "s"} will be marked for delete.`;
+  const type = activeConnection()?.type;
+  const ignoreFkReason = isObject ? "" : unsupportedReason(type, "deleteIgnoreFk");
+  const cascadeReason = isObject ? unsupportedReason(type, "dropCascade") : "";
   $("#deleteCascadeOption").checked = false;
+  $("#deleteCascadeOption").disabled = Boolean(cascadeReason);
+  $("#deleteCascadeOption").closest("label")?.classList.toggle("disabled", Boolean(cascadeReason));
   $("#deleteIgnoreFkOption").checked = false;
-  $("#deleteIgnoreFkOption").disabled = isObject;
-  $("#deleteIgnoreFkLabel").classList.toggle("disabled", isObject);
+  $("#deleteIgnoreFkOption").disabled = isObject || Boolean(ignoreFkReason);
+  $("#deleteIgnoreFkLabel").classList.toggle("disabled", isObject || Boolean(ignoreFkReason));
+  const ignoreFkHint = engineOf(type).id === "postgres"
+    ? "Requires a database role allowed to set session_replication_role."
+    : "Runs the deletes with FOREIGN_KEY_CHECKS = 0, then turns the checks back on.";
   $("#deleteIgnoreFkHint").textContent = isObject
-    ? "Foreign-key ignore only applies to row deletes; use cascade for dependent objects."
-    : "Requires a database role allowed to set session_replication_role.";
+    ? cascadeReason || "Foreign-key ignore only applies to row deletes; use cascade for dependent objects."
+    : ignoreFkReason || ignoreFkHint;
   closeGridContextMenu();
   $("#deleteOptionsDialog").showModal();
 }
@@ -5696,6 +5766,8 @@ function commitStructureCellEdit(cell, column, value) {
 
 function openStructureCellEditor(cell, column) {
   if (state.mutationBusy || column.editable === false) return;
+  const locked = unsupportedReason(activeConnection()?.type, "structureEdit");
+  if (locked) { showToast(locked, "error"); return; }
   const currentValue = cell.dataset.value || "";
   cell.innerHTML = "";
   const editor = column.type === "boolean" ? document.createElement("select") : document.createElement("input");
@@ -5795,6 +5867,13 @@ function renderStructure(info = state.currentTableInfo) {
     <label><span data-icon="search"></span><input id="structureColumnSearch" placeholder="Search for column..." /></label>
   `;
   body.append(editorHead);
+  const locked = unsupportedReason(activeConnection()?.type, "structureEdit");
+  if (locked) {
+    const note = document.createElement("p");
+    note.className = "field-hint structure-locked-note";
+    note.textContent = `Read-only. ${locked}`;
+    body.append(note);
+  }
 
   const stack = document.createElement("div");
   stack.className = "structure-grid-stack";
@@ -6248,6 +6327,8 @@ function blankStructureRow(kind) {
 }
 
 function addStructureDraft(kind) {
+  const locked = unsupportedReason(activeConnection()?.type, "structureEdit");
+  if (locked) { showToast(locked, "error"); return; }
   if (!state.currentTableInfo) {
     showToast("Open a table structure first.", "error");
     return;
@@ -7850,7 +7931,7 @@ async function requestSqlGeneration({ range, prompt, sourceValue, previousSugges
         model: state.settings.openAiModel || "gpt-5.4-mini",
         systemPrompt: sqlGenerationSystemPrompt(),
         prompt,
-        dialect: connection?.type === "postgres" ? "PostgreSQL" : "SQL",
+        dialect: engineOf(connection?.type).label,
         schemaSummary: aiSendSchemaInfo() ? schemaSummary() : "",
         schemaCatalog: aiSendSchemaInfo() ? schemaCatalogForAi() : null,
         currentSql: sourceValue,
@@ -8306,7 +8387,8 @@ function bindEvents() {
   $("#connectionForm").addEventListener("submit", async (event) => {
     event.preventDefault();
     const connection = readConnectionForm();
-    if (!connection.name || !connection.host || !connection.database || !connection.user) {
+    const engine = engineOf(connection.type);
+    if (!connection.name || (!engine.file && (!connection.host || !connection.user)) || ((engine.file || engine.id === "postgres") && !connection.database)) {
       $("#connectionFormStatus").textContent = "Fill the required fields.";
       $("#connectionFormStatus").className = "status-error";
       return;
@@ -8331,6 +8413,14 @@ function bindEvents() {
     applyStoredTagColorToForm();
   });
   $("#testConnectionButton").addEventListener("click", () => void runConnectionDiagnostics());
+  $("#connType").addEventListener("change", applyConnectionTypeFields);
+  $("#chooseDatabaseFileButton").addEventListener("click", async () => {
+    const engine = engineOf($("#connType").value);
+    const filePath = await window.desktopApi?.chooseDatabaseFile?.(engine.fileExtensions);
+    if (!filePath) return;
+    $("#connDatabase").value = filePath;
+    if (!$("#connName").value.trim()) $("#connName").value = filePath.split(/[\\/]/).pop();
+  });
   $("#importUrlButton").addEventListener("click", importConnectionUrl);
   $("#chooseSshKeyButton").addEventListener("click", async () => {
     if (window.desktopApi?.chooseSshKey) {
@@ -8784,14 +8874,17 @@ function quickOpenItems() {
     items.push({ id: `favorite:${favorite.id}`, section: "Saved queries", label: favorite.title || favorite.sql.slice(0, 60), detail: [favorite.folder, favorite.connectionName, favorite.database].filter(Boolean).join(" · "), keywords: `${favorite.keywords || ""} ${favorite.sql}`, icon: "star", action: "Open", run: () => { void openFavoriteSql(favorite); } });
   }
   for (const connection of state.connections) {
-    items.push({ id: `connection:${connection.id}`, section: "Connections", label: connection.name || connection.database, detail: [normalizeTag(connection.tag), `${connection.user}@${connection.host}`, connection.database].filter(Boolean).join(" · "), keywords: connection.group || "", icon: "database", action: "Connect", run: () => { void connect(connection.id); } });
+    items.push({ id: `connection:${connection.id}`, section: "Connections", label: connection.name || connection.database, detail: [normalizeTag(connection.tag), connectionAddress(connection)].filter(Boolean).join(" · "), keywords: connection.group || "", icon: "database", action: "Connect", run: () => { void connect(connection.id); } });
   }
   const tools = [
     { label: "ER diagram", keys: "⌘4", tool: "diagram", icon: "diagram" },
     { label: "Processes", keys: "⌘5", tool: "processes", icon: "activity" },
     { label: "Users and roles", keys: "⌘6", tool: "roles", icon: "users" }
   ];
-  for (const tool of tools) items.push({ id: `tool:${tool.tool}`, section: "Commands", label: tool.label, keys: shortcutLabel(tool.keys), icon: tool.icon, disabled: !connected, run: () => { void showToolMode(tool.tool); } });
+  for (const tool of tools) {
+    const reason = unsupportedReason(activeConnection()?.type, tool.tool);
+    items.push({ id: `tool:${tool.tool}`, section: "Commands", label: tool.label, detail: reason, keys: shortcutLabel(tool.keys), icon: tool.icon, disabled: !connected || Boolean(reason), run: () => { void showToolMode(tool.tool); } });
+  }
   for (const command of commandList()) {
     items.push({ id: `command:${command.label}`, section: "Commands", label: command.label, keys: command.keys ? shortcutLabel(command.keys) : "", icon: "terminal", disabled: Boolean(command.disabled), run: () => command.run() });
   }

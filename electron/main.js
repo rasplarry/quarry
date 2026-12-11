@@ -147,6 +147,18 @@ ipcMain.handle("choose-ssh-key", async () => {
   return result.filePaths[0];
 });
 
+ipcMain.handle("choose-database-file", async (_event, extensions) => {
+  const names = (Array.isArray(extensions) ? extensions : []).map((item) => String(item).replace(/^\./, "")).filter((item) => /^[\w-]+$/.test(item));
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Choose database file",
+    defaultPath: app.getPath("home"),
+    properties: ["openFile"],
+    filters: names.length ? [{ name: "Database files", extensions: names }, { name: "All files", extensions: ["*"] }] : []
+  });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  return result.filePaths[0];
+});
+
 ipcMain.on("close-window-shortcut", () => {
   mainWindow?.close();
 });

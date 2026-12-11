@@ -101,7 +101,11 @@ export interface StatementRange {
   hasCode: boolean;
 }
 
-/** Statement boundaries. Semicolons in literals, comments, dollar bodies and BEGIN ATOMIC bodies do not split. */
+/**
+ * Statement boundaries. Semicolons in literals, comments, dollar bodies, BEGIN ATOMIC bodies and
+ * the BEGIN … END body of a CREATE TRIGGER (SQLite, MySQL) do not split.
+ * ponytail: MySQL compound bodies with END IF / END LOOP inside are not tracked; run those one at a time.
+ */
 export function statementRanges(sql: string): StatementRange[] {
   const ranges: StatementRange[] = [];
   let start = 0;
@@ -109,12 +113,16 @@ export function statementRanges(sql: string): StatementRange[] {
   let atomicDepth = 0;
   let caseDepth = 0;
   let previousWord = "";
+  let firstWord = "";
+  let trigger = false;
   const append = (end: number) => {
     const raw = sql.slice(start, end);
     const text = raw.trim();
     if (text) ranges.push({ start, end, textStart: start + raw.length - raw.trimStart().length, text, hasCode });
     start = end + 1;
     hasCode = false;
+    firstWord = "";
+    trigger = false;
   };
   for (const token of tokenizeSql(sql)) {
     if (token.type === "punct" && token.text === ";" && !atomicDepth) {
@@ -125,7 +133,9 @@ export function statementRanges(sql: string): StatementRange[] {
     if (token.type !== "comment") hasCode = true;
     if (token.type === "word") {
       const word = token.text.toUpperCase();
-      if (word === "ATOMIC" && previousWord === "BEGIN") atomicDepth++;
+      if (!firstWord) firstWord = word;
+      else if (firstWord === "CREATE" && word === "TRIGGER") trigger = true;
+      if (trigger ? word === "BEGIN" : word === "ATOMIC" && previousWord === "BEGIN") atomicDepth++;
       else if (atomicDepth && word === "CASE") caseDepth++;
       else if (atomicDepth && word === "END") {
         if (caseDepth) caseDepth--; else atomicDepth--;

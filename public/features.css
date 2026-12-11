@@ -88,6 +88,10 @@ input.invalid { color: var(--danger); }
 /* ---------- Toolbar: tools, transaction, status color ---------- */
 .tool-segmented button { min-width: 38px; padding: 0 9px; display: inline-flex; align-items: center; justify-content: center; }
 .tool-segmented svg { width: 16px; height: 16px; }
+/* A tool the connection's engine lacks: still clickable, so the click can say why. */
+.tool-segmented button.unsupported { opacity: 0.38; }
+.tool-segmented button.unsupported:hover { opacity: 0.6; }
+.structure-locked-note { margin: 0 0 8px; padding: 6px 10px; border-left: 3px solid var(--line); }
 .transaction-pill { display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 4px 0 10px; border-radius: 99px; border: 1px solid #ecd3a6; background: #fdf5e6; color: #6f4706; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .transaction-pill.failed { border-color: #edc3c5; background: #fcecec; color: #8c2a2f; }
 .transaction-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; animation: quarry-pulse 1.6s ease-in-out infinite; }

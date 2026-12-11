@@ -537,31 +537,39 @@
             Type
             <select id="connType">
               <option value="postgres">PostgreSQL</option>
-              <option value="mysql" disabled>MySQL - planned</option>
-              <option value="sqlite" disabled>SQLite - planned</option>
+              <option value="mysql">MySQL</option>
+              <option value="mariadb">MariaDB</option>
+              <option value="sqlite">SQLite</option>
+              <option value="duckdb">DuckDB</option>
             </select>
           </label>
-          <label>
+          <label data-server-field>
             Host
             <input id="connHost" required value="localhost" />
           </label>
-          <label>
+          <label data-server-field>
             Port
             <input id="connPort" type="number" required value="5432" min="1" max="65535" />
           </label>
-          <label>
-            Database
-            <input id="connDatabase" required value="postgres" />
+          <label id="connDatabaseField">
+            <span id="connDatabaseLabel">Database</span>
+            <span class="inline-action">
+              <input id="connDatabase" required value="postgres" spellcheck="false" />
+              <button class="tool-button" id="chooseDatabaseFileButton" type="button" hidden>
+                <span data-icon="folder"></span>
+                Choose
+              </button>
+            </span>
           </label>
-          <label>
+          <label data-server-field>
             User
             <input id="connUser" required value="postgres" />
           </label>
-          <label>
+          <label data-server-field>
             Password
             <input id="connPassword" type="password" autocomplete="off" />
           </label>
-          <label>
+          <label data-server-field>
             SSL mode
             <select id="connSslMode">
               <option value="disable">disable · no TLS</option>
@@ -595,14 +603,15 @@
             </span>
           </label>
         </div>
+        <p class="field-hint" id="connFileHint" hidden></p>
         <p class="field-hint" id="safeModeHint">Statements run without extra confirmation. Unbounded UPDATE/DELETE still warn.</p>
 
         <details class="ssh-box advanced-box" id="connAdvanced">
           <summary>
             <span data-icon="lock"></span>
-            TLS certificates and startup SQL
+            <span id="connAdvancedTitle">TLS certificates and startup SQL</span>
           </summary>
-          <div class="form-grid">
+          <div class="form-grid" data-server-field>
             <label>
               CA certificate path
               <input id="connSslCaPath" placeholder="~/certs/root.crt" spellcheck="false" />
@@ -623,10 +632,10 @@
           <p class="field-hint">Runs after every new session is opened, before any query. A failing statement stops the connection.</p>
         </details>
 
-        <label class="url-import">
+        <label class="url-import" data-server-field>
           Import URL
           <div class="inline-action">
-            <input id="connUrl" placeholder="postgresql://user:pass@host:5432/db" />
+            <input id="connUrl" placeholder="postgresql://user:pass@host:5432/db or mysql://user@host:3306/db" />
             <button class="tool-button" id="importUrlButton" type="button">
               <span data-icon="download"></span>
               Import
@@ -634,7 +643,7 @@
           </div>
         </label>
 
-        <details class="ssh-box">
+        <details class="ssh-box" data-server-field>
           <summary>
             <span data-icon="terminal"></span>
             SSH tunnel

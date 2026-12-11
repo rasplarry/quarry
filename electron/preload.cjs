@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld("desktopApi", {
     return () => ipcRenderer.removeListener("app-shortcut", listener);
   },
   chooseSshKey: () => ipcRenderer.invoke("choose-ssh-key"),
+  chooseDatabaseFile: (extensions) => ipcRenderer.invoke("choose-database-file", extensions),
   onRefreshDataShortcut: (callback) => {
     if (typeof callback !== "function") return () => {};
     const listener = () => callback();

@@ -1,11 +1,12 @@
 # Quarry
 
-Quarry is a local database client for PostgreSQL. It can run in a browser during development and can be packaged as a macOS desktop app.
+Quarry is a local database client for PostgreSQL, MySQL, MariaDB, SQLite and DuckDB. It can run in a browser during development and can be packaged as a macOS desktop app.
 
 ## Features
 
 - PostgreSQL connections with libpq SSL modes (`disable` … `verify-full`), CA and client certificates, startup SQL, and a step-by-step connection test.
 - SSH tunnel support with password, private key text, or local key path.
+- MySQL and MariaDB over TLS or SSH; SQLite (`.sqlite`, `.db`, …) and DuckDB (`.duckdb`, or a `.parquet` file read-only) opened by file path, with new database files created next to the open one. These engines share browsing, the SQL editor, the data grid with reviewed edits, and import. Tools that need PostgreSQL (process list, roles, structure editing) are disabled with the reason; SQLite runs queries synchronously, so **Stop** takes effect between statements.
 - Saved connection profiles with tags, groups, status colors, sorting, and per-connection safe mode.
 - Database, schema, table, view, materialized view, function, sequence, and custom type browsing.
 - SQL editor with tabs, formatting, query variables, per-statement results and errors, execution history, and favorites with folders and keywords.

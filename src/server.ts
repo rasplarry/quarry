@@ -11,8 +11,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Client as PgClient } from "pg";
 import { Client as SshClient } from "ssh2";
-import { tokenizeSql } from "../public/sql-statements";
+import { buildFilterWhere, engineOf, engines, inlineParameters, normalizeSorts, orderByClause, unsupportedReason } from "../public/engines";
 import { routeAdmin } from "./pg-admin";
+import * as genericDriver from "./drivers/generic";
+
+const { expandLocalPath, stableHash } = genericDriver;
+const pg = engines.postgres.dialect;
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -268,10 +272,6 @@ function qualifiedName(schema, name) {
   return `${quoteIdent(schema)}.${quoteIdent(name)}`;
 }
 
-function stableHash(value) {
-  return createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 20);
-}
-
 function enumLabels(value) {
   if (Array.isArray(value)) return value;
   if (typeof value === "string") {
@@ -413,13 +413,6 @@ function withTimeout(promise, timeoutMs, label, onTimeout = null) {
       }
     );
   });
-}
-
-function expandLocalPath(value = "") {
-  if (!value || typeof value !== "string") return "";
-  if (value === "~") return os.homedir();
-  if (value.startsWith("~/")) return path.join(os.homedir(), value.slice(2));
-  return value;
 }
 
 async function connectSsh(sshConfig = {}) {
@@ -1222,137 +1215,6 @@ async function loadSchema(config) {
   });
 }
 
-function normalizedFilterJoin(value = "and") {
-  return String(value).toLowerCase() === "or" ? "or" : "and";
-}
-
-function buildFilterWhere(filters = [], values = [], filterJoin = "and") {
-  if (!Array.isArray(filters) || filters.length === 0) return "";
-  const clauses = [];
-  const joiner = normalizedFilterJoin(filterJoin) === "or" ? " or " : " and ";
-  const opMap = {
-    "=": "=",
-    "!=": "<>",
-    "<>": "<>",
-    "<": "<",
-    ">": ">",
-    "<=": "<=",
-    ">=": ">=",
-    "LIKE": "LIKE",
-    "ILIKE": "ILIKE"
-  };
-
-  for (const filter of filters) {
-    if (!filter?.enabled || !filter.column || !filter.operator) continue;
-    const operator = String(filter.operator).toUpperCase();
-    const value = filter.value ?? "";
-    const value2 = filter.value2 ?? "";
-    if (operator === "SQL" || filter.column === "__sql__") {
-      const condition = String(value).trim();
-      if (!condition) continue;
-      assertSingleCondition(condition);
-      clauses.push(condition);
-      continue;
-    }
-    if (filter.column === "__any__") {
-      values.push(`%${value}%`);
-      clauses.push(`_q::text ${operator.startsWith("NOT") ? "NOT ILIKE" : "ILIKE"} $${values.length}`);
-      continue;
-    }
-    const column = quoteIdent(filter.column);
-
-    if (opMap[operator]) {
-      values.push(value);
-      clauses.push(`${column} ${opMap[operator]} $${values.length}`);
-    } else if (operator === "IN" || operator === "NOT IN") {
-      const items = String(value).split(",").map((item) => item.trim()).filter(Boolean);
-      if (items.length === 0) continue;
-      const placeholders = items.map((item) => {
-        values.push(item);
-        return `$${values.length}`;
-      });
-      clauses.push(`${column} ${operator} (${placeholders.join(", ")})`);
-    } else if (operator === "IS NULL" || operator === "IS NOT NULL") {
-      clauses.push(`${column} ${operator}`);
-    } else if (operator === "BETWEEN" || operator === "NOT BETWEEN") {
-      values.push(value, value2);
-      clauses.push(`${column} ${operator} $${values.length - 1} AND $${values.length}`);
-    } else if (operator === "CONTAINS") {
-      values.push(`%${value}%`);
-      clauses.push(`${column}::text LIKE $${values.length}`);
-    } else if (operator === "NOT CONTAINS") {
-      values.push(`%${value}%`);
-      clauses.push(`${column}::text NOT LIKE $${values.length}`);
-    } else if (operator === "CONTAINS_CI") {
-      values.push(`%${value}%`);
-      clauses.push(`${column}::text ILIKE $${values.length}`);
-    } else if (operator === "NOT_CONTAINS_CI") {
-      values.push(`%${value}%`);
-      clauses.push(`${column}::text NOT ILIKE $${values.length}`);
-    } else if (operator === "PREFIX") {
-      values.push(`${value}%`);
-      clauses.push(`${column}::text LIKE $${values.length}`);
-    } else if (operator === "SUFFIX") {
-      values.push(`%${value}`);
-      clauses.push(`${column}::text LIKE $${values.length}`);
-    } else if (operator === "PREFIX_CI") {
-      values.push(`${value}%`);
-      clauses.push(`${column}::text ILIKE $${values.length}`);
-    } else if (operator === "SUFFIX_CI") {
-      values.push(`%${value}`);
-      clauses.push(`${column}::text ILIKE $${values.length}`);
-    }
-  }
-
-  return clauses.length ? `where ${clauses.map((clause) => `(${clause})`).join(joiner)}` : "";
-}
-
-/** A raw filter is spliced into WHERE, so it must stay one balanced expression. */
-function assertSingleCondition(condition) {
-  const tokens = tokenizeSql(condition);
-  let depth = 0;
-  for (const token of tokens) {
-    if (token.type === "punct" && token.text === ";") throw new Error("A SQL filter must be a single condition without semicolons.");
-    if (token.text === "(" && token.type === "punct") depth++;
-    if (token.text === ")" && token.type === "punct") depth--;
-    if (depth < 0) throw new Error("A SQL filter has an unmatched closing parenthesis.");
-  }
-  if (depth !== 0) throw new Error("A SQL filter has an unclosed parenthesis.");
-  const last = tokens.at(-1);
-  if (last && (last.type === "comment" || /^(--|\/\*)/.test(last.text))) throw new Error("End the SQL filter before any comment.");
-}
-
-/** Sort keys from the UI: [{column, direction}], first key wins. */
-function normalizeSorts(sorts, sort) {
-  const list = Array.isArray(sorts) ? sorts : sort?.column ? [sort] : [];
-  const seen = new Set();
-  return list
-    .filter((item) => item?.column && typeof item.column === "string" && !seen.has(item.column) && seen.add(item.column))
-    .slice(0, 8)
-    .map((item) => ({ column: item.column, direction: String(item.direction || "asc").toLowerCase() === "desc" ? "desc" : "asc" }));
-}
-
-/** Renders a parameterized statement with literal values, for review dialogs only. */
-function inlineParameters(sql, values = []) {
-  let output = "";
-  let cursor = 0;
-  for (const token of tokenizeSql(sql)) {
-    if (token.type !== "param") continue;
-    const value = values[Number(token.text.slice(1)) - 1];
-    output += sql.slice(cursor, token.start) + sqlLiteral(value);
-    cursor = token.end;
-  }
-  return output + sql.slice(cursor);
-}
-
-function sqlLiteral(value) {
-  if (value === null || value === undefined) return "NULL";
-  if (typeof value === "boolean") return value ? "TRUE" : "FALSE";
-  if (typeof value === "number" && Number.isFinite(value)) return String(value);
-  if (typeof value === "object") return quoteLiteral(JSON.stringify(value));
-  return quoteLiteral(value);
-}
-
 async function loadTableData(config, schema, table, limit = 300, offset = 0, filters = [], filterJoin = "and", sort = {}, knownPrimaryKey = [], sorts = null) {
   const startedAt = performance.now();
   const safeLimit = Math.min(Math.max(Number(limit) || 300, 1), 1000);
@@ -1366,16 +1228,14 @@ async function loadTableData(config, schema, table, limit = 300, offset = 0, fil
     const sortKeys = normalizeSorts(sorts, sort);
     const stableKeys = primaryKey.filter((column) => !sortKeys.some((item) => item.column === column)).map((column) => ({ column, direction: "asc" }));
     const orderKeys = [...sortKeys, ...stableKeys];
-    const orderSql = orderKeys.length
-      ? `ORDER BY ${orderKeys.map((item) => `${quoteIdent(item.column)} ${item.direction === "desc" ? "DESC NULLS LAST" : "ASC NULLS FIRST"}`).join(", ")}`
-      : "";
+    const orderSql = orderByClause(pg, orderKeys);
     const values = [];
-    const whereSql = buildFilterWhere(filters, values, filterJoin);
+    const whereSql = buildFilterWhere(pg, filters, values, filterJoin);
 
     const countValues = [...values];
     // The alias lets "any column" filters cast the whole row to text.
     const countSql = `select count(*)::bigint as count from ${tableSql} as _q ${whereSql}`;
-    const displaySql = `SELECT * FROM ${tableSql} AS _q ${whereSql ? `${inlineParameters(whereSql, values)} ` : ""}${orderSql ? `${orderSql} ` : ""}LIMIT ${safeLimit} OFFSET ${safeOffset}`;
+    const displaySql = `SELECT * FROM ${tableSql} AS _q ${whereSql ? `${inlineParameters(pg, whereSql, values)} ` : ""}${orderSql ? `${orderSql} ` : ""}LIMIT ${safeLimit} OFFSET ${safeOffset}`;
     values.push(safeLimit + 1, safeOffset);
     const sql = `select * from ${tableSql} as _q ${whereSql} ${orderSql} limit $${values.length - 1} offset $${values.length}`;
     const dataResult = await client.query(sql, values);
@@ -2000,7 +1860,7 @@ async function commitTableEdits(config, schema, table, primaryKey, changes = [],
   return withPg(config, async (client) => {
     const plan = await planTableEdits(client, schema, table, changes);
     if (options.dryRun) {
-      return { statements: plan.statements.map((statement) => inlineParameters(statement.sql, statement.values)), primaryKey: plan.keys };
+      return { statements: plan.statements.map((statement) => inlineParameters(pg, statement.sql, statement.values)), primaryKey: plan.keys };
     }
     if (transactionState(client) !== "idle") throw new Error("This connection has an open transaction from the SQL editor. Commit or roll it back before saving grid changes.");
     await client.query("begin");
@@ -2262,11 +2122,47 @@ const adminHelpers = {
   quoteLiteral
 };
 
+/** PostgreSQL keeps its own implementation; every other engine goes through drivers/generic. */
+const pgDriver = {
+  testConnection, diagnoseConnection, listDatabases, createDatabase, loadSchema, loadTableData, loadTableInfo, loadTableDdl,
+  exportDatabaseDdl, exportTableData, runQuery, cancelQuery, executeStatements, importRows, commitTableEdits, commitObjectDeletes, loadObjectDdl
+};
+
+genericDriver.configureGenericDrivers({ connectSsh, createSshTunnel, tlsOptionsFor });
+
+function driverFor(config) {
+  return engineOf(config?.type).id === "postgres" ? pgDriver : genericDriver;
+}
+
+/** Each route: how to call the driver and how to wrap its result in the response. */
+const apiRoutes = {
+  "/api/test-connection": (driver, body) => ({ data: driver.testConnection(body.config) }),
+  "/api/diagnose-connection": (driver, body) => ({ data: driver.diagnoseConnection(body.config) }),
+  "/api/execute": (driver, body) => ({ data: driver.executeStatements(body.config, body.statements, { atomic: body.atomic !== false }) }),
+  "/api/object-ddl": (driver, body) => ({ data: driver.loadObjectDdl(body.config, body.kind, body.oid).then((ddl) => ({ ddl })) }),
+  "/api/databases": (driver, body) => ({ data: driver.listDatabases(body.config) }),
+  "/api/create-database": (driver, body) => ({ data: driver.createDatabase(body.config, body.database) }),
+  "/api/schema": (driver, body) => ({ spread: driver.loadSchema(body.config) }),
+  "/api/table-data": (driver, body) => ({ data: driver.loadTableData(body.config, body.schema, body.table, body.limit, body.offset, body.filters, body.filterJoin, body.sort, body.primaryKey, body.sorts) }),
+  "/api/table-info": (driver, body) => ({ info: driver.loadTableInfo(body.config, body.schema, body.table) }),
+  "/api/table-ddl": (driver, body) => ({ ddl: driver.loadTableDdl(body.config, body.schema, body.table) }),
+  "/api/export-database": (driver, body) => ({ sql: driver.exportDatabaseDdl(body.config) }),
+  "/api/export-table-data": (driver, body) => ({ data: driver.exportTableData(body.config, body.schema, body.table) }),
+  "/api/query": (driver, body) => ({ data: driver.runQuery(body.config, body.statements || body.sql, body.queryId, { continueOnError: body.continueOnError, maxErrors: body.maxErrors }) }),
+  "/api/cancel-query": (driver, body) => ({ data: driver.cancelQuery(body.config, body.queryId) }),
+  "/api/import-rows": (driver, body) => ({ data: driver.importRows(body.config, body.schema, body.table, body.rows) }),
+  "/api/commit-table-edits": (driver, body) => ({ data: driver.commitTableEdits(body.config, body.schema, body.table, body.primaryKey, body.changes, { dryRun: Boolean(body.dryRun) }) }),
+  "/api/commit-object-deletes": (driver, body) => ({ data: driver.commitObjectDeletes(body.config, body.changes, { dryRun: Boolean(body.dryRun) }) })
+};
+
 async function routeApi(req, res, pathname) {
   let body = {};
   try {
     body = await readJson(req);
     if (pathname.startsWith("/api/admin/")) {
+      // The admin tools are PostgreSQL SQL; other engines get the same reason the UI shows.
+      const reason = unsupportedReason(body.config?.type, /process|backend/.test(pathname) ? "processes" : "roles");
+      if (reason) throw new Error(reason);
       const admin = await routeAdmin(pathname, body, adminHelpers);
       if (admin.handled) {
         sendJson(res, 200, { ok: true, data: admin.data });
@@ -2277,115 +2173,11 @@ async function routeApi(req, res, pathname) {
       sendJson(res, 200, { ok: true });
       return;
     }
-    if (pathname === "/api/test-connection") {
-      sendJson(res, 200, { ok: true, data: await testConnection(body.config) });
-      return;
-    }
-    if (pathname === "/api/diagnose-connection") {
-      sendJson(res, 200, { ok: true, data: await diagnoseConnection(body.config) });
-      return;
-    }
-    if (pathname === "/api/execute") {
-      sendJson(res, 200, { ok: true, data: await executeStatements(body.config, body.statements, { atomic: body.atomic !== false }) });
-      return;
-    }
-    if (pathname === "/api/object-ddl") {
-      sendJson(res, 200, { ok: true, data: { ddl: await loadObjectDdl(body.config, body.kind, body.oid) } });
-      return;
-    }
-    if (pathname === "/api/databases") {
-      sendJson(res, 200, { ok: true, data: await listDatabases(body.config) });
-      return;
-    }
-    if (pathname === "/api/create-database") {
-      sendJson(res, 200, { ok: true, data: await createDatabase(body.config, body.database) });
-      return;
-    }
-    if (pathname === "/api/schema") {
-      const schemaData = await loadSchema(body.config);
-      sendJson(res, 200, { ok: true, ...schemaData });
-      return;
-    }
-    if (pathname === "/api/table-data") {
-      sendJson(res, 200, {
-        ok: true,
-        data: await loadTableData(
-          body.config,
-          body.schema,
-          body.table,
-          body.limit,
-          body.offset,
-          body.filters,
-          body.filterJoin,
-          body.sort,
-          body.primaryKey,
-          body.sorts
-        )
-      });
-      return;
-    }
-    if (pathname === "/api/table-info") {
-      sendJson(res, 200, {
-        ok: true,
-        info: await loadTableInfo(body.config, body.schema, body.table)
-      });
-      return;
-    }
-    if (pathname === "/api/table-ddl") {
-      sendJson(res, 200, {
-        ok: true,
-        ddl: await loadTableDdl(body.config, body.schema, body.table)
-      });
-      return;
-    }
-    if (pathname === "/api/export-database") {
-      sendJson(res, 200, {
-        ok: true,
-        sql: await exportDatabaseDdl(body.config)
-      });
-      return;
-    }
-    if (pathname === "/api/export-table-data") {
-      sendJson(res, 200, {
-        ok: true,
-        data: await exportTableData(body.config, body.schema, body.table)
-      });
-      return;
-    }
-    if (pathname === "/api/query") {
-      sendJson(res, 200, { ok: true, data: await runQuery(body.config, body.statements || body.sql, body.queryId, { continueOnError: body.continueOnError, maxErrors: body.maxErrors }) });
-      return;
-    }
-    if (pathname === "/api/cancel-query") {
-      sendJson(res, 200, { ok: true, data: await cancelQuery(body.config, body.queryId) });
-      return;
-    }
-    if (pathname === "/api/import-rows") {
-      sendJson(res, 200, {
-        ok: true,
-        data: await importRows(body.config, body.schema, body.table, body.rows)
-      });
-      return;
-    }
-    if (pathname === "/api/commit-table-edits") {
-      sendJson(res, 200, {
-        ok: true,
-        data: await commitTableEdits(
-          body.config,
-          body.schema,
-          body.table,
-          body.primaryKey,
-          body.changes,
-          { dryRun: Boolean(body.dryRun) }
-        )
-      });
-      return;
-    }
-    if (pathname === "/api/commit-object-deletes") {
-      sendJson(res, 200, {
-        ok: true,
-        data: await commitObjectDeletes(body.config, body.changes, { dryRun: Boolean(body.dryRun) })
-      });
+    const route = apiRoutes[pathname];
+    if (route) {
+      const [[field, pending]] = Object.entries(route(driverFor(body.config), body));
+      const value = await pending;
+      sendJson(res, 200, field === "spread" ? { ok: true, ...value } : { ok: true, [field]: value });
       return;
     }
     if (pathname === "/api/ai/sql") {
@@ -2434,9 +2226,26 @@ async function serveStatic(req, res, pathname) {
   }
 }
 
+/**
+ * The API runs SQL and opens local database files (SQLite and DuckDB can read and
+ * write any file), so only Quarry's own page may call it: the Host must be this
+ * machine, which stops DNS rebinding, and a browser Origin must be that same
+ * host, which stops other sites from posting to localhost.
+ */
+function isLocalApiRequest(req) {
+  const host = String(req.headers.host || "");
+  if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)) return false;
+  const origin = req.headers.origin;
+  return !origin || origin === `http://${host}`;
+}
+
 async function handleRequest(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   if (url.pathname.startsWith("/api/")) {
+    if (!isLocalApiRequest(req)) {
+      sendJson(res, 403, { ok: false, error: "Requests from other sites are not allowed." });
+      return;
+    }
     await routeApi(req, res, url.pathname);
     return;
   }
@@ -2457,6 +2266,7 @@ export function startServer({ port = preferredPort, host = "127.0.0.1", attempts
       server.listen(candidatePort, host, () => {
         server.on("close", () => {
           closeAllPgSessions();
+          genericDriver.closeAllGenericSessions();
         });
         const address = server.address();
         const actualPort = typeof address === "object" && address ? address.port : candidatePort;
