@@ -27,8 +27,10 @@ export function tokenizeSql(sql: string): SqlToken[] {
     const start = i;
     if (/\s/.test(char)) { i++; continue; }
     if (char === "-" && next === "-") {
-      const end = sql.indexOf("\n", i);
-      i = end < 0 ? sql.length : end;
+      // PostgreSQL ends a line comment at either \n or \r.
+      let end = i + 2;
+      while (end < sql.length && sql[end] !== "\n" && sql[end] !== "\r") end++;
+      i = end;
       push("comment", start, i);
       continue;
     }

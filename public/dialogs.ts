@@ -184,10 +184,21 @@ export function reviewDialog(options: ReviewOptions): Promise<boolean> {
     }
 
     const list = element("ol", "review-list");
-    // Large batches (imports) list the first rows plus every risky statement; Copy SQL has the full text.
-    const shown = statements.filter((statement, index) => index < reviewListLimit || statement.destructive || statement.unbounded.length);
-    statements.forEach((statement, index) => { if (shown.includes(statement)) list.append(statementRow(statement, index, count)); });
-    if (shown.length < count) list.append(element("li", "review-more", `…and ${(count - shown.length).toLocaleString()} more statements. Copy SQL to see all of them.`));
+    // Only plain reads past the first rows are folded away: every statement that can change something is always listed.
+    const folded = statements.flatMap((statement, index) => (index >= reviewListLimit && (statement.kind === "read" || statement.kind === "empty") ? [index] : []));
+    const foldedSet = new Set(folded);
+    statements.forEach((statement, index) => { if (!foldedSet.has(index)) list.append(statementRow(statement, index, count)); });
+    if (folded.length) {
+      const more = element("li", "review-more", `${folded.length.toLocaleString()} more read-only statement${folded.length === 1 ? "" : "s"} hidden. `);
+      const expand = element("button", "link-button", "Show all");
+      expand.type = "button";
+      expand.addEventListener("click", () => {
+        more.remove();
+        list.replaceChildren(...statements.map((statement, index) => statementRow(statement, index, count)));
+      });
+      more.append(expand);
+      list.append(more);
+    }
     card.append(list);
 
     const tools = element("div", "review-tools");

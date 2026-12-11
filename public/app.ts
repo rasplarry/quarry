@@ -3914,7 +3914,8 @@ async function reviewImportedStartupSql(connections) {
   const keep = await reviewDialog({
     title: "Keep startup SQL from this file?",
     subtitle: `${withSql.map((connection) => connection.name).join(", ")} will run this SQL every time ${withSql.length === 1 ? "it connects" : "they connect"}.`,
-    statements: withSql.flatMap((connection) => statementRanges(connection.initSql).filter((range) => range.hasCode).map((range) => range.text)),
+    // The server sends startup SQL verbatim, so review the raw text rather than our split of it.
+    statements: withSql.map((connection) => connection.initSql),
     reasons: ["Only keep startup SQL you recognise. Choose Cancel to import the connections without it."],
     level: "warn",
     confirmLabel: "Keep startup SQL"
@@ -7512,8 +7513,8 @@ function mapSqlOutsideLiterals(sql, transform) {
 
     if (char === "-" && next === "-") {
       flush();
-      const end = sql.indexOf("\n", i + 2);
-      const stop = end === -1 ? sql.length : end;
+      let stop = i + 2;
+      while (stop < sql.length && sql[stop] !== "\n" && sql[stop] !== "\r") stop++;
       output += sql.slice(i, stop);
       i = stop;
       continue;

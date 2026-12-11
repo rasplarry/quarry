@@ -93,6 +93,15 @@ describe("statement boundaries", () => {
   });
 });
 
+describe("line comments", () => {
+  test("end at a carriage return like PostgreSQL", () => {
+    const ranges = statementRanges("-- note\rDROP TABLE shop.orders;").filter((range) => range.hasCode);
+    expect(ranges).toHaveLength(1);
+    expect(ranges[0].text).toContain("DROP TABLE");
+    expect(analyzeSql("-- note\rDROP TABLE shop.orders;")[0].destructive).toBe(true);
+  });
+});
+
 describe("query variables", () => {
   test("found outside literals, casts, comments and slices", () => {
     const sql = "select :a, ':b', \":c\", now()::date, arr[1:2], x[1:n] -- :d\n where id = :a and name = :이름";
