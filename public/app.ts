@@ -6,6 +6,8 @@ import { setDialogIcons, confirmDialog, reviewDialog, variablesDialog, formDialo
 import { openQuickOpen } from "./quick-open";
 import { createDiagramPanel } from "./erd";
 import { engineOf, unsupportedReason, buildFilterWhere, inlineParameters, orderByClause, normalizeSorts } from "./engines";
+import { rectOf, rectCellCount, moveCell, pastePlan } from "./grid-range";
+import { findPattern, attachSqlFind } from "./sql-find";
 
 const storageKeys = {
   connections: "local-db-studio:connections",
@@ -349,6 +351,7 @@ const state = {
   resultSelectionAnchorIndex: null,
   activeGridSource: null,
   dragSelection: null,
+  gridRange: { data: null, result: null },
   tableTabs: [],
   activeTableTabId: null,
   dataRefreshLoading: null,
@@ -637,7 +640,7 @@ function clearConnectionWorkspace() {
   state.schemaTypeSelectionAnchorKey = null;
 	  state.resultSets = [];
   state.activeResultIndex = 0;
-  state.selectedResultRows = new Set();
+  state.selectedResultRows = new Set(); state.gridRange.result = null;
   state.resultSelectionAnchorIndex = null;
   state.activeGridSource = null;
   state.queryMessages = [];
@@ -647,10 +650,8 @@ function clearConnectionWorkspace() {
   $("#connectionState").textContent = "No connection";
   $("#editorConnectionLabel").textContent = "Disconnected";
   $("#sqlEditor").value = state.sqlTabs[0].sql;
-  $("#gridSearch").value = "";
   $("#dataGrid").innerHTML = "";
-  $("#tableTitle").textContent = "No table selected";
-  $("#tableSubtitle").textContent = "";
+  $("#gridAccess").textContent = "";
   $("#pageInfo").textContent = "Rows 0-0";
   $("#dataElapsed").textContent = "No query";
   setDataRefreshLoading(false);
@@ -732,7 +733,7 @@ function restoreConnectionTab(tab) {
   state.schemaTypeSelectionAnchorKey = null;
 	  state.resultSets = tab.resultSets || [];
   state.activeResultIndex = tab.activeResultIndex || 0;
-  state.selectedResultRows = new Set();
+  state.selectedResultRows = new Set(); state.gridRange.result = null;
   state.resultSelectionAnchorIndex = null;
   state.activeGridSource = null;
   state.queryMessages = tab.queryMessages || [];
@@ -747,7 +748,6 @@ function restoreConnectionTab(tab) {
   $("#sqlEditor").value = activeTab?.sql || "";
   $("#connectionState").textContent = tab.status || connection?.name || "Connected";
   $("#editorConnectionLabel").textContent = connection?.name || "Disconnected";
-  $("#gridSearch").value = activeTableTab()?.gridSearch || "";
   renderConnectionTabs();
   renderConnections();
   renderSqlTabs();
@@ -903,7 +903,7 @@ function createSqlTab(sql = "", title = null) {
   };
   state.sqlTabs.push(tab);
   state.activeSqlTabId = tab.id;
-  state.selectedResultRows = new Set();
+  state.selectedResultRows = new Set(); state.gridRange.result = null;
   state.resultSelectionAnchorIndex = null;
   state.activeGridSource = "result";
   syncSqlTabsToActiveConnectionTab();
@@ -924,7 +924,7 @@ function activateSqlTab(id) {
   const tab = state.sqlTabs.find((item) => item.id === id);
   if (!tab) return;
   state.activeSqlTabId = id;
-  state.selectedResultRows = new Set();
+  state.selectedResultRows = new Set(); state.gridRange.result = null;
   state.resultSelectionAnchorIndex = null;
   state.activeGridSource = "result";
   syncSqlTabsToActiveConnectionTab();
@@ -955,7 +955,7 @@ function closeSqlTab(id) {
     only.resultView = "data";
     only.messages = [];
     only.generationReview = null;
-    state.selectedResultRows = new Set();
+    state.selectedResultRows = new Set(); state.gridRange.result = null;
     state.resultSelectionAnchorIndex = null;
     state.activeGridSource = "result";
     syncSqlTabsToActiveConnectionTab();
@@ -974,7 +974,7 @@ function closeSqlTab(id) {
   if (state.activeSqlTabId === id) {
     const next = state.sqlTabs[Math.max(0, index - 1)] || state.sqlTabs[0];
     state.activeSqlTabId = next.id;
-    state.selectedResultRows = new Set();
+    state.selectedResultRows = new Set(); state.gridRange.result = null;
     state.resultSelectionAnchorIndex = null;
     state.activeGridSource = "result";
     syncSqlTabsToActiveConnectionTab();
@@ -1259,7 +1259,7 @@ function resetActiveDatabaseWorkspace() {
   state.schemaTypeSelectionAnchorKey = null;
   state.resultSets = [];
   state.activeResultIndex = 0;
-  state.selectedResultRows = new Set();
+  state.selectedResultRows = new Set(); state.gridRange.result = null;
   state.resultSelectionAnchorIndex = null;
   state.activeGridSource = null;
   state.queryMessages = [];
@@ -1281,7 +1281,7 @@ function resetActiveDatabaseWorkspace() {
     tab.pendingObjectDeletes = [];
     tab.resultSets = [];
     tab.activeResultIndex = 0;
-    state.selectedResultRows = new Set();
+    state.selectedResultRows = new Set(); state.gridRange.result = null;
     state.resultSelectionAnchorIndex = null;
     state.activeGridSource = null;
     tab.queryMessages = [];
@@ -1558,18 +1558,19 @@ async function decryptQuarryPayload(payload, password) {
 }
 
 async function writeClipboard(textValue) {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(textValue);
-    return;
-  }
+  // The async API can be refused (no permission, page not focused); the copy command still works then.
+  if (await navigator.clipboard?.writeText?.(textValue).then(() => true, () => false)) return;
+  const focused = document.activeElement;
   const textarea = document.createElement("textarea");
   textarea.value = textValue;
   textarea.style.position = "fixed";
   textarea.style.opacity = "0";
   document.body.append(textarea);
   textarea.select();
-  document.execCommand("copy");
+  const copied = document.execCommand("copy");
   textarea.remove();
+  focused?.focus?.({ preventScroll: true });
+  if (!copied) throw new Error("Could not write to the clipboard.");
 }
 
 async function withButtonLoading(button, task) {
@@ -1893,6 +1894,7 @@ function dataRowKey(row, rowIndex, result = state.currentTable) {
 
 function restoreDataSelectionFromSelectedIndex(result = state.currentTable) {
   state.selectedRows = new Set();
+  state.gridRange.data = null;
   state.dataSelectionAnchorKey = null;
   if (state.selectedRowIndex === null || !result?.rows?.[state.selectedRowIndex]) return;
   const row = result.rows[state.selectedRowIndex];
@@ -1913,6 +1915,7 @@ function foreignKeyForColumn(columnName) {
 }
 
 function renderCellValue(cell, field, row, displayValue) {
+  cell.classList.toggle("null-cell", row[field.name] == null);
   const fk = foreignKeyForColumn(field.name);
   if (!fk || row[field.name] === null || row[field.name] === undefined) {
     cell.textContent = displayValue;
@@ -1999,7 +2002,6 @@ function openTextCellInputEditor(cell, field, row, rowIndex, rowKey, pkValues) {
     renderCellValue(cell, field, row, cellValue(row[field.name]));
     cell.classList.toggle("changed", state.pendingEdits.some((change) => change.rowKey === rowKey && change.column === field.name));
     cell.focus({ preventScroll: true });
-    updateExpandedRow(cell.closest("tr"), row, state.currentTable.fields, "data");
     return true;
   };
   input.addEventListener("mousedown", (event) => event.stopPropagation());
@@ -2034,7 +2036,6 @@ async function openForeignKeyTab(fk, row) {
   tab.filterJoin = "and";
   tab.filtersApplied = true;
   tab.filterBarOpen = true;
-  tab.gridSearch = "";
   state.filters = cloneFilters(filters);
   state.filterJoin = "and";
   persistTableFilterState(fk.foreign_schema, fk.foreign_table, tab.filters, tab.filterJoin);
@@ -2115,7 +2116,6 @@ function getOrCreateTableTab(schema, table) {
       filtersApplied: false,
       filterBarOpen: false,
       sort: null,
-      gridSearch: "",
       selectedRowIndex: null,
       pendingEdits: []
     };
@@ -2132,7 +2132,6 @@ function saveActiveTabState() {
   tab.filters = cloneFilters(state.filters);
   tab.filterJoin = normalizedFilterJoin(state.filterJoin);
   tab.filterBarOpen = !$("#filterBar")?.hidden && state.filters.length > 0;
-  tab.gridSearch = $("#gridSearch")?.value || "";
   tab.selectedRowIndex = state.selectedRowIndex;
   tab.pendingEdits = [...state.pendingEdits];
   persistTableFilterState(tab.schema, tab.table, tab.filters, tab.filterJoin);
@@ -2230,22 +2229,16 @@ function showRowInspector(row, rowIndex, anchorCell = null, options = {}) {
   open();
 }
 
+/** Hides the row sidebar; the grid selection stays, as in TablePlus. */
 function closeRowInspector() {
   state.inspectorOpen = false;
   clearPendingRowInspector();
-  state.selectedRowIndex = null;
-  state.selectedRows = new Set();
-  state.dataSelectionAnchorKey = null;
-  const tab = activeTableTab();
-  if (tab) tab.selectedRowIndex = null;
-  $$("#dataGrid tr.selected-row").forEach((item) => item.classList.remove("selected-row"));
-  renderRowInspector(null);
+  setRowInspectorVisible(false);
   updateApplySelectedState();
 }
 
 function setGridLoading(schema, table) {
-  $("#tableTitle").textContent = `${schema}.${table}`;
-  $("#tableSubtitle").textContent = "Loading rows...";
+  $("#gridAccess").textContent = "Loading rows…";
   const tbody = document.createElement("tbody");
   const row = document.createElement("tr");
   const cell = document.createElement("td");
@@ -2331,10 +2324,8 @@ function closeTableTab(id) {
       state.filterJoin = "and";
       syncFilterBarVisibility();
       $("#dataGrid").innerHTML = "";
-      $("#tableTitle").textContent = "No table selected";
-      $("#tableSubtitle").textContent = "";
+      $("#gridAccess").textContent = "";
       $("#pageInfo").textContent = "Rows 0-0";
-      $("#gridSearch").value = "";
       $("#dataElapsed").textContent = "No query";
       setDataRefreshLoading(false);
       renderRowInspector(null);
@@ -2365,7 +2356,6 @@ function activateTableTab(id) {
   state.filters = cloneFilters(tab.filters);
   state.filterJoin = normalizedFilterJoin(tab.filterJoin);
   state.pendingEdits = [...(tab.pendingEdits || [])];
-  $("#gridSearch").value = tab.gridSearch || "";
   $("#tableInfoButton").disabled = !state.currentTableInfo;
   $("#structureInfoButton").disabled = !state.currentTableInfo;
   updateDataRefreshButton();
@@ -2988,15 +2978,8 @@ const historySearchOptions = { matchCase: false, wholeWord: false, regex: false 
 
 function historyMatcher(query) {
   if (!query) return () => true;
-  const flags = historySearchOptions.matchCase ? "u" : "iu";
-  let source = historySearchOptions.regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (historySearchOptions.wholeWord) source = `(?<![\\p{L}\\p{N}_])(?:${source})(?![\\p{L}\\p{N}_])`;
-  try {
-    const pattern = new RegExp(source, flags);
-    return (text) => pattern.test(text);
-  } catch {
-    return null;
-  }
+  const pattern = findPattern(query, historySearchOptions);
+  return pattern ? (text) => pattern.test(text) : null;
 }
 
 function renderHistory() {
@@ -4386,12 +4369,12 @@ async function openTable(schema, table, offset = 0, options = {}) {
   state.currentOffset = previousResult?.offset || 0;
   state.selectedRowIndex = null;
   state.selectedRows = new Set();
+  state.gridRange.data = null;
   state.filters = cloneFilters(tab.filters);
   state.filterJoin = normalizedFilterJoin(tab.filterJoin);
   state.pendingEdits = [];
   state.currentTable = previousResult || { schema, table, fields: [], rows: [], primaryKey: [], limit: pageSize, offset: 0 };
   state.currentTableInfo = tab.tableInfo || null;
-  $("#gridSearch").value = tab.gridSearch || "";
   renderDataTabs();
   renderSchema();
   showDataMode();
@@ -4402,7 +4385,7 @@ async function openTable(schema, table, offset = 0, options = {}) {
       sql: tableQueryPreview(schema, table, offset, tab)
     });
   } else {
-    $("#tableSubtitle").textContent = "Loading rows…";
+    $("#gridAccess").textContent = "Loading rows…";
   }
   $("#dataGrid").setAttribute("aria-busy", "true");
   updateDataRefreshButton();
@@ -4426,7 +4409,6 @@ async function openTable(schema, table, offset = 0, options = {}) {
     state.pendingEdits = [];
     renderDataGrid(tab.result, true);
     renderStructure(tab.tableInfo);
-    syncFilterBarVisibility();
     appendQueryMessage({ status: "ok", source: "Data", sql: response.data.sql || tableQueryPreview(schema, table, offset, tab), elapsedMs: response.data.elapsedMs, rowCount: response.data.rows.length }, { targetSqlTab: null });
     if (!options.skipHistory) addHistoryEntry("table", `Open ${schema}.${table}`, { schema, table, sql: response.data.sql, filters, filterJoin, sort: requestedSort });
     setReady(`${response.data.rows.length} rows in ${formatDuration(response.data.elapsedMs)}`);
@@ -4461,6 +4443,8 @@ async function openTable(schema, table, offset = 0, options = {}) {
       $("#dataGrid").setAttribute("aria-busy", "false");
       setDataRefreshLoading(false);
       renderDataTabs();
+      // state.filters was re-cloned above; rebind the filter rows to it, failure path included.
+      syncFilterBarVisibility();
       updateApplySelectedState();
     }
   }
@@ -4544,10 +4528,19 @@ async function toggleSort(column, additive = false) {
   });
 }
 
-function visibleDataGridItems(result, filter = $("#gridSearch").value) {
-  return (result?.rows || [])
-    .map((row, rowIndex) => ({ row, rowIndex, rowKey: dataRowKey(row, rowIndex, result) }))
-    .filter(({ row }) => rowMatches(result.fields, row, filter));
+function visibleDataGridItems(result) {
+  return (result?.rows || []).map((row, rowIndex) => ({ row, rowIndex, rowKey: dataRowKey(row, rowIndex, result) }));
+}
+
+/** Columns the data grid shows: the table's fields minus those hidden from the Columns menu. */
+function visibleGridFields(result = state.currentTable, tab = activeTableTab()) {
+  const hidden = new Set(tab?.hiddenColumns || []);
+  return (result?.fields || []).filter((field) => !hidden.has(field.name));
+}
+
+function canEditDataRow(row, result = state.currentTable) {
+  return Boolean(state.dataGridEditable && row && !row.__pendingDelete && !state.mutationBusy && !activeTableTab()?.loading
+    && (result?.primaryKey?.length || row.__pendingInsert));
 }
 
 function syncDataRowSelectionClasses() {
@@ -4661,32 +4654,27 @@ function renderGridHeader(table, fields, scope, renderLabel) {
 
 function renderDataGrid(result, editable = false) {
   const table = $("#dataGrid");
-  const filter = $("#gridSearch").value.trim().toLowerCase();
   const tab = activeTableTab();
+  state.dataGridEditable = editable;
   $("#tableInfoButton").disabled = !state.currentTableInfo;
   $("#structureInfoButton").disabled = !state.currentTableInfo;
-  $("#tableTitle").textContent = result?.schema ? `${result.schema}.${result.table}` : "No table selected";
   const rowStart = result?.rows?.length ? result.offset + 1 : result?.offset || 0;
   const rowEnd = result ? result.offset + (result.rows?.length || 0) : 0;
   const loadingSort = tab?.loading && tab.loadingAction === "sort" ? (tab.sort || { column: "" }) : null;
-  $("#tableSubtitle").textContent = loadingSort
-    ? `sorting by ${(tab.sorts || [loadingSort]).map((item) => item.column).join(", ") || "default order"}…`
-    : result?.primaryKey?.length
-      ? `primary key: ${result.primaryKey.join(", ")}`
-      : result && canInsertRows(result)
-        ? "no primary key · rows can be added, not edited"
-        : "read-only grid";
-  const totalText = result && Number.isFinite(Number(result.totalRows))
-    ? ` / ${formatRowNumber(result.totalRows)}`
-    : "";
-  $("#pageInfo").textContent = result
-    ? `Rows ${formatRowNumber(rowStart)}-${formatRowNumber(rowEnd)}${totalText}`
-    : "Rows 0-0";
-  $("#dataElapsed").textContent = result?.elapsedMs ? formatDuration(result.elapsedMs) : "No query";
+  $("#gridAccess").textContent = loadingSort
+    ? `Sorting by ${(tab.sorts || [loadingSort]).map((item) => item.column).join(", ") || "default order"}…`
+    : !result?.fields?.length || result.primaryKey?.length ? ""
+      : canInsertRows(result) ? "No primary key · insert only" : "Read only";
+  $("#gridAccess").title = result?.primaryKey?.length ? `Primary key: ${result.primaryKey.join(", ")}` : "";
+  const totalText = result && Number.isFinite(Number(result.totalRows)) ? ` of ${formatRowNumber(result.totalRows)}` : "";
+  $("#pageInfo").textContent = !result ? "No rows"
+    : result.rows?.length ? `${formatRowNumber(rowStart)}–${formatRowNumber(rowEnd)}${totalText} rows` : `0${totalText} rows`;
+  $("#dataElapsed").textContent = result?.elapsedMs ? formatDuration(result.elapsedMs) : "";
   $("#filterSqlPreview").hidden = !result?.displaySql;
   $("#filterSqlPreviewText").textContent = result?.displaySql || "";
-  $("#prevPageButton").disabled = !result || result.offset <= 0;
-  $("#nextPageButton").disabled = !result?.hasMore;
+  $("#prevPageButton").disabled = !result || result.offset <= 0 || Boolean(tab?.loading);
+  $("#nextPageButton").disabled = !result?.hasMore || Boolean(tab?.loading);
+  syncColumnsButton();
 
   if (!result || !result.fields?.length) {
     table.innerHTML = "";
@@ -4694,9 +4682,9 @@ function renderDataGrid(result, editable = false) {
     return;
   }
 
-  const visibleItems = visibleDataGridItems(result, filter);
-
-  const header = renderGridHeader(table, result.fields, tab || result, (th, field) => {
+  const visibleItems = visibleDataGridItems(result);
+  const fields = visibleGridFields(result, tab);
+  const header = renderGridHeader(table, fields, tab || result, (th, field) => {
     const sortButton = document.createElement("button");
     sortButton.type = "button";
     sortButton.className = "column-sort-button";
@@ -4704,18 +4692,23 @@ function renderDataGrid(result, editable = false) {
     const sortIndex = sorts.findIndex((item) => item.column === field.name);
     const direction = sortIndex >= 0 ? sorts[sortIndex].direction : "";
     if (sortIndex === 0) th.setAttribute("aria-sort", direction === "desc" ? "descending" : "ascending");
-    sortButton.textContent = field.name;
+    const name = document.createElement("span");
+    name.className = "column-name";
+    name.textContent = field.name;
+    sortButton.append(name);
     if (direction) {
       const mark = document.createElement("span");
       mark.className = "sort-mark";
-      mark.textContent = `${direction === "desc" ? "↓" : "↑"}${sorts.length > 1 ? sortIndex + 1 : ""}`;
+      mark.textContent = `${direction === "desc" ? "▼" : "▲"}${sorts.length > 1 ? sortIndex + 1 : ""}`;
       sortButton.append(mark);
     }
-    sortButton.title = `${field.name}${direction ? ` · sorted ${direction === "desc" ? "descending" : "ascending"}${sorts.length > 1 ? ` (key ${sortIndex + 1} of ${sorts.length})` : ""}` : ""}\nClick to sort · Shift+click to add a sort key`;
+    const type = state.currentTableInfo?.columns?.find((column) => column.name === field.name)?.type;
+    sortButton.title = `${field.name}${type ? ` · ${type}` : ""}${direction ? ` · sorted ${direction === "desc" ? "descending" : "ascending"}${sorts.length > 1 ? ` (key ${sortIndex + 1} of ${sorts.length})` : ""}` : ""}\nClick to sort · Shift+click to add a sort key · Right-click for more`;
     sortButton.disabled = Boolean(tab?.loading && !loadingSort);
     sortButton.classList.toggle("sorting", Boolean(loadingSort) && sortIndex >= 0);
     sortButton.addEventListener("click", (event) => toggleSort(field.name, event.shiftKey));
     th.append(sortButton);
+    th.addEventListener("contextmenu", (event) => { event.preventDefault(); openColumnHeaderMenu(event, field); });
   });
 
   const tbody = document.createElement("tbody");
@@ -4728,64 +4721,41 @@ function renderDataGrid(result, editable = false) {
       row.__pendingInsert ? "pending-insert-row" : ""
     ].filter(Boolean).join(" ");
     tr.dataset.rowKey = rowKey;
-    const selectRow = (mode = "single", options = {}) => selectDataGridRow(row, rowIndex, rowKey, visibleItems, mode, options);
-    tr.addEventListener("mousedown", (event) => {
-      if (event.button !== 0) return;
-      if (event.target?.closest?.("button, input, textarea, select, [contenteditable='true']")) return;
-      event.preventDefault();
-      const mode = selectionModeFromEvent(event);
-      selectRow(mode, { showInspector: false });
-      state.dragSelection = mode.startsWith("range") ? null : { source: "data", mode: "add" };
-    });
-    tr.addEventListener("mouseenter", () => {
-      if (state.dragSelection?.source !== "data") return;
-      selectRow("add", { showInspector: false });
-    });
-    tr.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
-      state.activeGridSource = "data";
-      if (!state.selectedRows.has(rowKey)) selectRow("single", { anchorCell: event.target?.closest?.("td") || null });
-      openGridContextMenu(event, "data", row);
-    });
-    tr.addEventListener("click", (event) => {
-      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-      if (event.target.closest("button, textarea, select")) return;
-      selectRow("single", { showInspector: false });
-      const cell = event.target.closest("td");
-      cell?.focus({ preventScroll: true });
-      if (event.detail === 1) toggleExpandedRow(tr, row, result.fields, "data");
-    });
-
-    result.fields.forEach((field, columnIndex) => {
+    const canEdit = editable && canEditDataRow(row, result);
+    fields.forEach((field) => {
       const td = document.createElement("td");
       td.dataset.column = field.name;
-      td.tabIndex = columnIndex === 0 && rowIndex === visibleItems[0]?.rowIndex ? 0 : -1;
+      td.tabIndex = -1;
       renderCellValue(td, field, row, cellValue(row[field.name]));
-      const canEdit = editable && !row.__pendingDelete && !state.mutationBusy && !tab?.loading && (result.primaryKey?.length || row.__pendingInsert);
-      td.classList.toggle("editable-cell", Boolean(canEdit));
+      td.classList.toggle("editable-cell", canEdit);
       td.classList.toggle("changed", state.pendingEdits.some((change) => change.rowKey === rowKey && change.column === field.name));
-      td.title = `${field.name} · Click to expand full row${canEdit ? " · Double-click or F2 to edit" : " · Read only"}`;
-      td.addEventListener("dblclick", (event) => {
-        if (!canEdit || event.target.closest("button, textarea, select")) return;
-        event.stopPropagation();
-        if (enumOptionsForColumn(field.name).length) openEnumCellEditor(td, field, row, rowIndex, rowKey, pkValues);
-        else openTextCellInputEditor(td, field, row, rowIndex, rowKey, pkValues);
-      });
-      td.addEventListener("keydown", (event) => handleCellNavigation(event, td, tr, row, result.fields, "data", canEdit
+      const edit = canEdit
         ? () => enumOptionsForColumn(field.name).length
           ? openEnumCellEditor(td, field, row, rowIndex, rowKey, pkValues)
           : openTextCellInputEditor(td, field, row, rowIndex, rowKey, pkValues)
-        : null));
+        : null;
+      td.addEventListener("dblclick", (event) => {
+        if (!edit || event.target.closest("button, textarea, select")) return;
+        event.stopPropagation();
+        edit();
+      });
+      td.addEventListener("keydown", (event) => handleCellNavigation(event, td, tr, row, fields, "data", edit));
       tr.append(td);
     });
     tbody.append(tr);
   });
 
-  if (!visibleItems.length) appendGridEmpty(tbody, result.fields.length, filter ? "No rows match this page search." : "This table returned no rows.", filter ? () => { $("#gridSearch").value = ""; tab.gridSearch = ""; renderDataGrid(result, editable); } : null);
+  if (!visibleItems.length) appendGridEmpty(tbody, fields.length, tab?.appliedFilters?.length ? "No rows match the filters." : "This table has no rows.");
+  // Re-rendering replaces the focused cell; keep keyboard focus in the grid.
+  const hadFocus = table.contains(document.activeElement);
+  const keepCol = gridCellPosition(document.activeElement)?.pos.col || 0;
   table.replaceChildren(...header, tbody);
-  $("#pageInfo").textContent += filter ? ` · ${visibleItems.length} matches on this page` : "";
-  $("#prevPageButton").disabled ||= Boolean(tab?.loading);
-  $("#nextPageButton").disabled ||= Boolean(tab?.loading);
+  paintGridRange("data");
+  // A new page has no selection yet: land on its first row, same column.
+  if (hadFocus && !state.gridRange.data && visibleItems.length) {
+    const at = { row: 0, col: Math.min(keepCol, fields.length - 1) };
+    setGridRange("data", at, at);
+  } else if (hadFocus) focusGridCell();
   const selectedItem = visibleItems.find((item) => item.rowIndex === state.selectedRowIndex);
   if (selectedItem) {
     renderRowInspector(selectedItem.row, selectedItem.rowIndex);
@@ -4793,6 +4763,186 @@ function renderDataGrid(result, editable = false) {
     renderRowInspector(null);
   }
   updateApplySelectedState();
+}
+
+/* ---------- TablePlus-style cell selection, shared by the data and result grids ---------- */
+
+function gridTable(source) {
+  return source === "data" ? $("#dataGrid") : $("#resultsBody table");
+}
+
+function gridRows(source) {
+  return [...(gridTable(source)?.tBodies[0]?.rows || [])].filter((tr) => tr.matches("tr[data-row-key], tr[data-row-index]"));
+}
+
+function gridSourceOf(element) {
+  return element?.closest?.("#dataGrid") ? "data" : element?.closest?.("#resultsBody") ? "result" : null;
+}
+
+/** The grid row behind a <tr>: the row object, its index in the result, and (data grid) its key. */
+function gridItemFor(source, tr) {
+  if (source === "data") return visibleDataGridItems(state.currentTable).find((item) => item.rowKey === tr?.dataset.rowKey) || null;
+  const rowIndex = Number(tr?.dataset.rowIndex);
+  const row = activeResult()?.rows?.[rowIndex];
+  return row ? { row, rowIndex } : null;
+}
+
+function gridFieldsFor(source) {
+  return source === "data" ? visibleGridFields() : activeResult()?.fields || [];
+}
+
+function gridCellPosition(td) {
+  const tr = td?.closest?.("tr");
+  const source = gridSourceOf(td);
+  if (!source || !tr?.matches("tr[data-row-key], tr[data-row-index]")) return null;
+  return { source, tr, pos: { row: gridRows(source).indexOf(tr), col: td.cellIndex } };
+}
+
+/** Selects the block between anchor and focus: rows in it become the row selection used by delete, copy and the sidebar. */
+function setGridRange(source, anchor, focus, options = {}) {
+  state.activeGridSource = source;
+  state.gridRange[source] = { anchor, focus, rowMode: Boolean(options.rowMode) };
+  if (!options.rowMode) syncRowsFromRange(source);
+  paintGridRange(source);
+  const td = gridRows(source)[focus.row]?.cells[focus.col];
+  if (td && options.focus !== false) {
+    td.focus({ preventScroll: true });
+    td.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+}
+
+function syncRowsFromRange(source) {
+  const { anchor, focus } = state.gridRange[source];
+  const rect = rectOf(anchor, focus);
+  const rows = gridRows(source);
+  const covered = rows.slice(rect.top, rect.bottom + 1);
+  if (source === "data") {
+    state.selectedRows = new Set(covered.map((tr) => tr.dataset.rowKey));
+    state.dataSelectionAnchorKey = rows[anchor.row]?.dataset.rowKey ?? null;
+    const item = gridItemFor("data", rows[focus.row]);
+    state.selectedRowIndex = item?.rowIndex ?? null;
+    const tab = activeTableTab();
+    if (tab) tab.selectedRowIndex = state.selectedRowIndex;
+    syncDataRowSelectionClasses();
+    if (state.inspectorOpen && item) renderRowInspector(item.row, item.rowIndex);
+    updateApplySelectedState();
+  } else {
+    state.selectedResultRows = new Set(covered.map((tr) => Number(tr.dataset.rowIndex)));
+    state.resultSelectionAnchorIndex = Number(rows[anchor.row]?.dataset.rowIndex);
+    syncResultRowSelectionClasses();
+  }
+}
+
+/** Paints the selected block and the focused cell; a range left over from other rows is dropped. */
+function paintGridRange(source) {
+  const table = gridTable(source);
+  if (!table) return;
+  table.querySelectorAll("td.cell-selected, td.cell-focus").forEach((td) => td.classList.remove("cell-selected", "cell-focus"));
+  const rows = gridRows(source);
+  const range = state.gridRange[source];
+  if (range && (!rows[range.focus.row]?.cells[range.focus.col] || !rows[range.anchor.row]?.cells[range.anchor.col])) state.gridRange[source] = null;
+  const current = state.gridRange[source];
+  const focusCell = current ? rows[current.focus.row].cells[current.focus.col] : rows[0]?.cells[0];
+  table.querySelectorAll("td[tabindex='0']").forEach((td) => { td.tabIndex = -1; });
+  if (focusCell) focusCell.tabIndex = 0;
+  if (!current) return;
+  if (!current.rowMode) {
+    const rect = rectOf(current.anchor, current.focus);
+    for (let row = rect.top; row <= rect.bottom; row++) {
+      for (let col = rect.left; col <= rect.right; col++) rows[row]?.cells[col]?.classList.add("cell-selected");
+    }
+  }
+  focusCell.classList.add("cell-focus");
+}
+
+/** Click a cell, Shift+click or drag for a block, Cmd/Ctrl+click to pick whole rows. */
+function bindGridPointer(table, source) {
+  table.addEventListener("mousedown", (event) => {
+    if (event.button !== 0 || event.target.closest("button, input, textarea, select, [contenteditable='true']")) return;
+    const hit = gridCellPosition(event.target.closest("td"));
+    if (!hit) return;
+    event.preventDefault();
+    const range = state.gridRange[source];
+    if (event.metaKey || event.ctrlKey) {
+      const item = gridItemFor(source, hit.tr);
+      const mode = event.shiftKey ? "range-add" : "toggle";
+      if (source === "data") selectDataGridRow(item.row, item.rowIndex, item.rowKey, visibleDataGridItems(state.currentTable), mode, { showInspector: false });
+      else selectResultRow(item.rowIndex, mode);
+      setGridRange(source, hit.pos, hit.pos, { rowMode: true });
+      return;
+    }
+    setGridRange(source, event.shiftKey && range ? range.anchor : hit.pos, hit.pos);
+    state.dragSelection = { source, cells: true };
+  });
+  table.addEventListener("mouseover", (event) => {
+    if (!state.dragSelection?.cells || state.dragSelection.source !== source) return;
+    const hit = gridCellPosition(event.target.closest?.("td"));
+    const range = state.gridRange[source];
+    if (!hit || !range || (hit.pos.row === range.focus.row && hit.pos.col === range.focus.col)) return;
+    setGridRange(source, range.anchor, hit.pos);
+  });
+  table.addEventListener("contextmenu", (event) => {
+    const hit = gridCellPosition(event.target.closest("td"));
+    if (!hit) return;
+    event.preventDefault();
+    const range = state.gridRange[source];
+    const selectedRows = source === "data" ? state.selectedRows : state.selectedResultRows;
+    const key = source === "data" ? hit.tr.dataset.rowKey : Number(hit.tr.dataset.rowIndex);
+    const rect = range && !range.rowMode ? rectOf(range.anchor, range.focus) : null;
+    const inside = rect
+      ? hit.pos.row >= rect.top && hit.pos.row <= rect.bottom && hit.pos.col >= rect.left && hit.pos.col <= rect.right
+      : selectedRows.has(key);
+    if (!inside) setGridRange(source, hit.pos, hit.pos);
+    openGridContextMenu(event, source, gridItemFor(source, hit.tr)?.row, event.target.closest("td"));
+  });
+}
+
+/** Cmd/Ctrl+C: one cell copies its value, a block copies tab-separated cells, Cmd-picked rows copy whole rows. */
+async function copyGridSelection(source) {
+  try { await copyGridRange(source); } catch (error) { showToast(error.message, "error"); }
+}
+
+async function copyGridRange(source) {
+  const range = state.gridRange[source];
+  if (!range || range.rowMode) { await copySelectedRows("plain", source); return; }
+  const rect = rectOf(range.anchor, range.focus);
+  const fields = gridFieldsFor(source).slice(rect.left, rect.right + 1);
+  const rows = gridRows(source).slice(rect.top, rect.bottom + 1).map((tr) => gridItemFor(source, tr)?.row).filter(Boolean);
+  if (rectCellCount(rect) === 1) { await copyValue(rows[0]?.[fields[0]?.name]); return; }
+  await writeClipboard(selectedRowsToPlainText(fields, rows));
+  showToast(`Copied ${rectCellCount(rect)} cells.`);
+}
+
+/** Cmd/Ctrl+V: pastes copied cells from the selection's top-left; one copied value fills the whole selection. */
+async function pasteIntoDataGrid() {
+  if (!state.currentTable || state.mutationBusy) return;
+  const range = state.gridRange.data;
+  if (!range) { showToast("Select a cell first.", "error"); return; }
+  const textValue = await navigator.clipboard?.readText?.().catch(() => null);
+  if (textValue == null) { showToast("Could not read the clipboard.", "error"); return; }
+  const rows = gridRows("data");
+  const fields = visibleGridFields();
+  const rect = range.rowMode ? rectOf(range.focus, range.focus) : rectOf(range.anchor, range.focus);
+  let pasted = 0, skipped = 0;
+  for (const { row: position, col, value } of pastePlan(textValue, rect, rows.length, fields.length)) {
+    const item = gridItemFor("data", rows[position]);
+    const field = fields[col];
+    if (!item || !canEditDataRow(item.row)) { skipped++; continue; }
+    const type = state.currentTableInfo?.columns?.find((column) => column.name === field.name)?.type || "";
+    try {
+      // A copied NULL cell reads "NULL"; paste it back as NULL so copy → paste round-trips.
+      const next = value === "NULL" ? null : parseCellInput(value, item.row[field.name], type);
+      if (sameValue(next, item.row[field.name])) continue;
+      recordCellEdit({ row: item.row, rowIndex: item.rowIndex, rowKey: item.rowKey, pkValues: rowPkValues(item.row), column: field.name, value: next });
+      pasted++;
+    } catch (error) {
+      skipped++;
+      showToast(`${field.name}: ${error.message}`, "error");
+    }
+  }
+  renderDataGrid(state.currentTable, true);
+  closeGridContextMenu();
+  if (pasted || skipped) setReady(`Pasted ${pasted} cell${pasted === 1 ? "" : "s"}${skipped ? ` · ${skipped} read-only or invalid skipped` : ""}`);
 }
 
 /** Rows can be inserted into any table or simple view, even without a primary key; not into materialized views. */
@@ -4811,8 +4961,9 @@ function updateApplySelectedState() {
   $("#addRowButton").disabled = !canInsertRows() || state.mutationBusy || Boolean(activeTableTab()?.loading);
   $("#previewEditsButton").disabled = count === 0 || state.mutationBusy;
   $("#undoEditButton").disabled = !state.pendingEdits.length || state.mutationBusy;
-  $("#deleteRowsButton").disabled = !state.currentTable?.primaryKey?.length || !activeDataSelection().length || state.mutationBusy;
-  $("#inspectRowButton").disabled = !activeDataSelection().length;
+  $("#inspectRowButton").disabled = !state.currentTable?.fields?.length;
+  $("#inspectRowButton").setAttribute("aria-pressed", String(Boolean(state.inspectorOpen)));
+  $("#dataFooter").classList.toggle("has-pending", count > 0);
 }
 
 function activeDataSelection() {
@@ -4916,7 +5067,15 @@ function selectAllDataRows() {
   const tab = activeTableTab();
   if (tab) tab.selectedRowIndex = state.selectedRowIndex;
   renderDataGrid(state.currentTable, true);
+  selectWholeGrid("data");
   return true;
+}
+
+function selectWholeGrid(source) {
+  const rows = gridRows(source);
+  const cols = rows[0]?.cells.length || 0;
+  if (!rows.length || !cols) return;
+  setGridRange(source, { row: 0, col: 0 }, { row: rows.length - 1, col: cols - 1 }, { focus: false });
 }
 
 function selectAllResultRows() {
@@ -4926,6 +5085,7 @@ function selectAllResultRows() {
   state.resultSelectionAnchorIndex = result.rows.length ? 0 : null;
   state.activeGridSource = "result";
   renderResults();
+  selectWholeGrid("result");
   return true;
 }
 
@@ -4935,8 +5095,9 @@ function selectedRowsToCsv(fields, rows, withHeader = false) {
   return body.split("\n").slice(1).join("\n");
 }
 
+/** Tab-separated text; JSON stays on one line so every row is one line. */
 function selectedRowsToPlainText(fields, rows) {
-  return rows.map((row) => fields.map((field) => fullValue(row[field.name])).join("\t")).join("\n");
+  return rows.map((row) => fields.map((field) => cellValue(row[field.name])).join("\t")).join("\n");
 }
 
 function selectedRowsToHtml(fields, rows) {
@@ -4996,15 +5157,15 @@ function handleGridKeyboardShortcut(event) {
   const key = event.key.toLowerCase();
   const selection = selectionForSource(source);
 
-  if (key === "c" && selection.rows.length > 0) {
+  if (key === "c" && (selection.rows.length > 0 || state.gridRange[source])) {
     event.preventDefault();
-    void copySelectedRows(event.shiftKey ? "csvHeader" : "plain", source);
+    void copyGridSelection(source);
     return true;
   }
 
-  if (key === "v" && source === "data" && selection.rows.length > 0) {
+  if (key === "v" && source === "data" && state.gridRange.data) {
     event.preventDefault();
-    void pasteRowsFromClipboard();
+    void pasteIntoDataGrid();
     return true;
   }
 
@@ -5033,6 +5194,7 @@ function addPendingInsert(row) {
   state.activeGridSource = "data";
   state.selectedRowIndex = 0;
   renderDataGrid(state.currentTable, true);
+  setGridRange("data", { row: 0, col: 0 }, { row: 0, col: 0 });
   updateApplySelectedState();
 }
 
@@ -5086,28 +5248,6 @@ function markSelectedRowsForDelete(options = {}) {
   if (tab) tab.pendingEdits = [...state.pendingEdits];
   renderDataGrid(state.currentTable, true);
   updateApplySelectedState();
-  closeGridContextMenu();
-}
-
-async function pasteRowsFromClipboard() {
-  if (!state.currentTable) return;
-  const selected = activeDataSelection();
-  if (selected.length === 0) return;
-  const textValue = await navigator.clipboard?.readText?.().catch(() => "") || "";
-  if (!textValue.trim()) {
-    showToast("Clipboard is empty.", "error");
-    return;
-  }
-  const lines = textValue.trim().split(/\r?\n/);
-  const fields = state.currentTable.fields || [];
-  selected.forEach(({ row, rowIndex, rowKey }, selectedIndex) => {
-    const values = (lines[selectedIndex] || lines[0]).split(/\t|,/);
-    fields.forEach((field, index) => {
-      if (values[index] === undefined) return;
-      recordCellEdit({ row, rowIndex, rowKey, pkValues: rowPkValues(row, state.currentTable), column: field.name, value: values[index] });
-    });
-  });
-  renderDataGrid(state.currentTable, true);
   closeGridContextMenu();
 }
 
@@ -5228,13 +5368,60 @@ function confirmDeleteOptions(event) {
   else markSelectedRowsForDelete(options);
 }
 
-function menuButton(label, action, disabled = false) {
+function menuButton(label, action, disabled = false, keys = "") {
   const button = document.createElement("button");
   button.type = "button";
   button.textContent = label;
   button.disabled = disabled;
+  if (keys) {
+    const hint = document.createElement("kbd");
+    hint.textContent = keys;
+    button.append(hint);
+  }
   if (action) button.addEventListener("click", action);
   return button;
+}
+
+function menuSeparator() {
+  const separator = document.createElement("div");
+  separator.className = "menu-separator";
+  return separator;
+}
+
+/** A context-menu entry that opens a side panel of more entries on hover or click. */
+function contextSubmenu(label, items, disabled = false) {
+  const group = document.createElement("div");
+  group.className = "context-submenu";
+  const trigger = menuButton(label, null, disabled || !items.length);
+  trigger.classList.add("submenu-trigger");
+  const panel = document.createElement("div");
+  panel.className = "context-submenu-panel";
+  panel.append(...items);
+  group.append(trigger, panel);
+  const open = () => {
+    clearTimeout(group.closeTimer);
+    group.parentElement?.querySelectorAll(".context-submenu.open").forEach((other) => { if (other !== group) other.classList.remove("open"); });
+    group.classList.add("open");
+  };
+  const scheduleClose = () => {
+    clearTimeout(group.closeTimer);
+    group.closeTimer = setTimeout(() => group.classList.remove("open"), 240);
+  };
+  group.addEventListener("mouseenter", open);
+  group.addEventListener("mouseleave", scheduleClose);
+  trigger.addEventListener("click", (event) => {
+    event.preventDefault();
+    if (!trigger.disabled) group.classList.toggle("open");
+  });
+  return group;
+}
+
+function placeContextMenu(menu, clientX, clientY) {
+  const rect = placeFixedMenu(menu, clientX, clientY);
+  menu.querySelectorAll(".context-submenu").forEach((group) => {
+    group.classList.toggle("flip-x", rect.left + rect.width + 204 > window.innerWidth - 8);
+    group.classList.toggle("flip-y", rect.top + group.offsetTop + 300 > window.innerHeight - 8);
+  });
 }
 
 function placeFixedMenu(menu, clientX, clientY, options = {}) {
@@ -5253,67 +5440,312 @@ function placeFixedMenu(menu, clientX, clientY, options = {}) {
   return { left, top, width: rect.width, height: rect.height };
 }
 
-function openGridContextMenu(event, source, row) {
+/** Right-click on a cell, laid out like TablePlus: look, set, filter; copy and paste; row actions. */
+function openGridContextMenu(event, source, row, cell = null) {
   const menu = $("#gridContextMenu");
   const isData = source === "data";
   const { rows } = selectionForSource(source);
-  const column = event.target.closest("td[data-column]")?.dataset.column;
+  const column = cell?.dataset.column;
+  const field = column === undefined ? null : gridFieldsFor(source).find((item) => item.name === column);
   const canMutate = isData && state.currentTable?.primaryKey?.length;
+  const canEdit = isData && canEditDataRow(row);
   menu.innerHTML = "";
-  if (column !== undefined) {
-    menu.append(menuButton("Copy value", () => {
-      closeGridContextMenu();
-      void copyValue(row[column]);
-    }));
-    if (rows.length > 1) {
-      menu.append(menuButton("Copy column values", () => copySelectedRows("plain", source, column)));
+  if (field) {
+    const tr = cell.closest("tr");
+    menu.append(menuButton("Quick Look", () => { closeGridContextMenu(); openQuickLook(source, tr, cell); }, false, "⌘↩"));
+    if (isData) {
+      menu.append(
+        contextSubmenu("Set Value", setValueItems(row, field), !canEdit),
+        contextSubmenu("Quick Filter", quickFilterItems(field, row[field.name]))
+      );
     }
+    menu.append(menuSeparator());
   }
-  menu.append(
-    menuButton("Paste", () => pasteRowsFromClipboard(), !isData),
-    menuButton("Duplicate", () => duplicateSelectedRows(), !isData || rows.length === 0),
-    menuButton("Add row", () => addEmptyRow(), !isData || !state.currentTable),
-    menuButton("Delete...", () => openDeleteOptionsDialog("data"), !canMutate || rows.length === 0)
-  );
-  const copyGroup = document.createElement("div");
-  copyGroup.className = "context-submenu";
-  const copyButton = menuButton("Copy rows >", null, rows.length === 0);
-  const submenu = document.createElement("div");
-  submenu.className = "context-submenu-panel";
-  [
-    ["Plain text", "plain"],
+  const range = state.gridRange[source];
+  const blockSize = range && !range.rowMode ? rectCellCount(rectOf(range.anchor, range.focus)) : 0;
+  menu.append(menuButton(blockSize > 1 ? `Copy ${blockSize} Cells` : "Copy", () => { closeGridContextMenu(); void copyGridSelection(source); }, rows.length === 0, "⌘C"));
+  menu.append(contextSubmenu(rows.length > 1 ? `Copy ${rows.length} Rows As` : "Copy Row As", [
+    ["Plain Text", "plain"],
     ["JSON", "json"],
     ["HTML", "html"],
-    ["Markdown table", "markdown"],
+    ["Markdown Table", "markdown"],
     ["CSV", "csv"],
-    ["CSV with header", "csvHeader"],
-    ["Insert statements", "insert"]
-  ].forEach(([label, format]) => {
-    submenu.append(menuButton(label, () => copySelectedRows(format, source), rows.length === 0));
+    ["CSV with Header", "csvHeader"],
+    ["INSERT Statement", "insert"]
+  ].map(([label, format]) => menuButton(label, () => copySelectedRows(format, source))), rows.length === 0));
+  if (field) {
+    menu.append(menuButton("Copy Column Name", () => { closeGridContextMenu(); void writeClipboard(field.name).then(() => showToast("Column name copied.")); }));
+    if (rows.length > 1) menu.append(menuButton("Copy Column Values", () => copySelectedRows("plain", source, column)));
+  }
+  if (isData) {
+    menu.append(
+      menuButton("Paste", () => void pasteIntoDataGrid(), !state.gridRange.data, "⌘V"),
+      menuSeparator(),
+      menuButton("Add Row", () => addEmptyRow(), !canInsertRows() || state.mutationBusy, "⌘I"),
+      menuButton(rows.length > 1 ? `Duplicate ${rows.length} Rows` : "Duplicate Row", () => duplicateSelectedRows(), rows.length === 0 || state.mutationBusy, "⌘D"),
+      menuButton(rows.length > 1 ? `Delete ${rows.length} Rows…` : "Delete Row…", () => openDeleteOptionsDialog("data"), !canMutate || rows.length === 0, "⌫"),
+      menuSeparator(),
+      menuButton("Refresh", () => { closeGridContextMenu(); refreshCurrentDataTable(); }, false, "⌘R")
+    );
+  }
+  placeContextMenu(menu, event.clientX, event.clientY);
+}
+
+/** Set Value: NULL and empty string for any editable cell; DEFAULT for a new row (the column is left out of the INSERT). */
+function setValueItems(row, field) {
+  const apply = (value) => () => { closeGridContextMenu(); setDataCellValue(row, field.name, value); };
+  const items = [menuButton("NULL", apply(null)), menuButton("Empty String", apply(""))];
+  if (row?.__pendingInsert) items.push(menuButton("DEFAULT", () => { closeGridContextMenu(); setInsertDefault(row, field.name); }));
+  return items;
+}
+
+function setDataCellValue(row, column, value, options = {}) {
+  const item = visibleDataGridItems(state.currentTable).find((candidate) => candidate.row === row);
+  if (!item || !canEditDataRow(row)) return;
+  recordCellEdit({ row, rowIndex: item.rowIndex, rowKey: item.rowKey, pkValues: rowPkValues(row), column, value });
+  refreshDataCell(item.rowKey, column, options);
+}
+
+function setInsertDefault(row, column) {
+  const insert = state.pendingEdits.find((change) => change.action === "insert" && change.rowKey === row.__rowKey);
+  if (!insert) return;
+  delete insert.values[column];
+  delete row[column];
+  refreshDataCell(row.__rowKey, column);
+}
+
+/** Re-renders one data cell after an edit made outside the grid (sidebar, Quick Look, Set Value). */
+function refreshDataCell(rowKey, column, options = {}) {
+  const tr = $$("#dataGrid tr[data-row-key]").find((item) => item.dataset.rowKey === rowKey);
+  const td = tr ? Array.from(tr.cells).find((item) => item.dataset.column === column) : null;
+  const item = visibleDataGridItems(state.currentTable).find((candidate) => candidate.rowKey === rowKey);
+  if (!td || !item) return;
+  const field = state.currentTable.fields.find((candidate) => candidate.name === column);
+  renderCellValue(td, field, item.row, cellValue(item.row[column]));
+  td.classList.toggle("changed", state.pendingEdits.some((change) => change.rowKey === rowKey && change.column === column));
+  if (options.renderInspector !== false && state.inspectorOpen && state.selectedRowIndex === item.rowIndex) renderRowInspector(item.row, item.rowIndex);
+  updateApplySelectedState();
+}
+
+/** Option+Return on a cell: the Set Value menu at the cell. */
+function openSetValueMenu(cell) {
+  const hit = gridCellPosition(cell);
+  const item = hit && gridItemFor("data", hit.tr);
+  const field = visibleGridFields().find((candidate) => candidate.name === cell.dataset.column);
+  if (!item || !field) return;
+  const menu = $("#gridContextMenu");
+  menu.replaceChildren(...setValueItems(item.row, field));
+  const rect = cell.getBoundingClientRect();
+  placeFixedMenu(menu, rect.left, rect.bottom + 2);
+  menu.querySelector("button")?.focus();
+}
+
+/** Quick Filter: filter the table by this cell's value without typing it. */
+function quickFilterItems(field, value) {
+  const text = value == null ? "" : valueText(value, false);
+  const short = text.length > 24 ? `${text.slice(0, 24)}…` : text;
+  const make = (label, operator) => menuButton(label, () => { closeGridContextMenu(); void applyQuickFilter(field.name, operator, text); });
+  const items = value == null ? [] : [
+    make(`= '${short}'`, "="),
+    make(`<> '${short}'`, "<>"),
+    make(`Contains '${short}'`, "CONTAINS"),
+    make(`Has prefix '${short}'`, "PREFIX")
+  ];
+  items.push(make("IS NULL", "IS NULL"), make("IS NOT NULL", "IS NOT NULL"));
+  return items;
+}
+
+async function applyQuickFilter(column, operator, value) {
+  if (!state.currentTable || !canReplaceTableRows()) return;
+  state.filters.push({ enabled: true, column, operator, value: operator.includes("NULL") ? "" : value, value2: "" });
+  const tab = activeTableTab();
+  if (tab) tab.filterBarOpen = true;
+  syncFilterBarVisibility();
+  await applyFilters(state.filterJoin, state.filters.length - 1);
+}
+
+/** Right-click on a column header: sort, filter, copy, hide. */
+function openColumnHeaderMenu(event, field, source = "data") {
+  const menu = $("#gridContextMenu");
+  menu.innerHTML = "";
+  const copyName = menuButton("Copy Column Name", () => { closeGridContextMenu(); void writeClipboard(field.name).then(() => showToast("Column name copied.")); });
+  if (source === "result") {
+    const result = activeResult();
+    menu.append(copyName, menuButton("Copy Column Values", async () => {
+      closeGridContextMenu();
+      await writeClipboard((result?.rows || []).map((row) => fullValue(row[field.name])).join("\n"));
+      showToast("Column values copied.");
+    }));
+    placeContextMenu(menu, event.clientX, event.clientY);
+    return;
+  }
+  const tab = activeTableTab();
+  const sorts = tab?.sorts ?? (tab?.sort ? [tab.sort] : []);
+  const sorted = sorts.find((item) => item.column === field.name);
+  const busy = Boolean(tab?.loading) || !canReplaceTableRows();
+  const visibleCount = visibleGridFields().length;
+  menu.append(
+    menuButton("Sort Ascending", () => { closeGridContextMenu(); void setColumnSort(field.name, "asc"); }, busy || sorted?.direction === "asc"),
+    menuButton("Sort Descending", () => { closeGridContextMenu(); void setColumnSort(field.name, "desc"); }, busy || sorted?.direction === "desc"),
+    menuButton("Remove Sort", () => { closeGridContextMenu(); void setColumnSort(field.name, null); }, busy || !sorted),
+    menuSeparator(),
+    menuButton("Filter with Column", () => { closeGridContextMenu(); addFilter({ column: field.name, operator: "=" }, { focus: true }); }),
+    copyName,
+    menuSeparator(),
+    menuButton("Hide Column", () => { closeGridContextMenu(); setHiddenColumns([...(tab?.hiddenColumns || []), field.name]); }, visibleCount <= 1),
+    menuButton("Show All Columns", () => { closeGridContextMenu(); setHiddenColumns([]); }, !tab?.hiddenColumns?.length)
+  );
+  placeContextMenu(menu, event.clientX, event.clientY);
+}
+
+/** Sets this column's sort direction (null removes it) and keeps the other sort keys. */
+async function setColumnSort(column, direction) {
+  const tab = activeTableTab();
+  if (!tab || !state.currentTable || tab.loading) return;
+  const sorts = tab.sorts ?? (tab.sort ? [tab.sort] : []);
+  const others = sorts.filter((item) => item.column !== column);
+  const next = direction ? [{ column, direction }, ...others] : others;
+  await openTable(tab.schema, tab.table, 0, { force: true, loadingAction: "sort", sorts: next.slice(0, 8), skipHistory: true });
+}
+
+function setHiddenColumns(names) {
+  const tab = activeTableTab();
+  if (!tab || !state.currentTable) return;
+  const known = new Set(state.currentTable.fields.map((field) => field.name));
+  tab.hiddenColumns = [...new Set(names)].filter((name) => known.has(name));
+  state.gridRange.data = null;
+  renderDataGrid(state.currentTable, true);
+  if (!$("#columnsPopover").hidden) renderColumnsPopover();
+}
+
+function syncColumnsButton() {
+  const hidden = activeTableTab()?.hiddenColumns?.length || 0;
+  $("#hiddenColumnCount").hidden = !hidden;
+  $("#hiddenColumnCount").textContent = hidden ? `${hidden} hidden` : "";
+  $("#columnsButton").classList.toggle("active", Boolean(hidden));
+  $("#columnsButton").disabled = !state.currentTable?.fields?.length;
+}
+
+/** Columns to Show (Option+Cmd+F): tick the columns the grid displays. */
+function toggleColumnsPopover(force) {
+  const popover = $("#columnsPopover");
+  const open = force ?? popover.hidden;
+  $("#columnsButton").setAttribute("aria-expanded", String(open));
+  if (!open) { popover.hidden = true; return; }
+  if (!state.currentTable?.fields?.length) return;
+  $("#columnsSearch").value = "";
+  renderColumnsPopover();
+  popover.hidden = false;
+  const button = $("#columnsButton").getBoundingClientRect();
+  placeFixedMenu(popover, button.left, button.top - popover.offsetHeight - 6);
+  $("#columnsSearch").focus();
+}
+
+function renderColumnsPopover() {
+  const tab = activeTableTab();
+  const hidden = new Set(tab?.hiddenColumns || []);
+  const fields = state.currentTable?.fields || [];
+  const search = $("#columnsSearch").value.trim().toLowerCase();
+  const list = $("#columnsList");
+  list.replaceChildren(...fields.filter((field) => field.name.toLowerCase().includes(search)).map((field) => {
+    const label = document.createElement("label");
+    label.className = "columns-item";
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = !hidden.has(field.name);
+    box.disabled = box.checked && fields.length - hidden.size <= 1;
+    box.addEventListener("change", () => {
+      setHiddenColumns(box.checked ? [...hidden].filter((name) => name !== field.name) : [...hidden, field.name]);
+    });
+    const name = document.createElement("span");
+    name.textContent = field.name;
+    const type = document.createElement("small");
+    type.textContent = state.currentTableInfo?.columns?.find((column) => column.name === field.name)?.type || "";
+    label.append(box, name, type);
+    return label;
+  }));
+  if (!list.children.length) list.innerHTML = '<div class="empty-state">No matching columns.</div>';
+  $("#columnsSummary").textContent = `${fields.length - hidden.size} of ${fields.length} shown`;
+  $("#showAllColumnsButton").disabled = !hidden.size;
+}
+
+/** Quick Look (Cmd+Return): the whole value in a larger editor; editable data cells can be changed here. */
+function openQuickLook(source, tr, cell) {
+  const item = gridItemFor(source, tr);
+  const column = cell?.dataset.column;
+  if (!item || column === undefined) return;
+  const value = item.row[column];
+  const editable = source === "data" && canEditDataRow(item.row);
+  const type = source === "data" ? state.currentTableInfo?.columns?.find((candidate) => candidate.name === column)?.type || "" : "";
+  const isJson = value !== null && typeof value === "object" || /^(json|jsonb)$/i.test(type);
+  state.quickLook = { source, row: item.row, rowIndex: item.rowIndex, rowKey: item.rowKey, column, type, editable, cell };
+  $("#quickLookTitle").textContent = column;
+  const position = source === "data" ? (state.currentTable.offset || 0) + item.rowIndex + 1 : item.rowIndex + 1;
+  $("#quickLookSubtitle").textContent = [type, `Row ${formatRowNumber(position)}`, value == null ? "NULL" : ""].filter(Boolean).join(" · ");
+  $("#quickLookValue").value = editValue(value);
+  $("#quickLookValue").placeholder = value == null ? "NULL" : "";
+  $("#quickLookValue").readOnly = !editable;
+  $("#quickLookJson").hidden = !isJson;
+  $("#quickLookHint").textContent = editable ? "⌘↩ Apply · Esc Close" : "Read only";
+  $("#quickLookApplyButton").hidden = !editable;
+  $("#quickLookNullButton").hidden = !editable;
+  $("#quickLookDialog").showModal();
+  $("#quickLookValue").focus();
+  $("#quickLookValue").setSelectionRange(0, 0);
+}
+
+function applyQuickLook(event) {
+  event?.preventDefault();
+  const look = state.quickLook;
+  if (!look?.editable) { $("#quickLookDialog").close(); return; }
+  try {
+    const next = parseCellInput($("#quickLookValue").value, look.row[look.column], look.type);
+    if (!sameValue(next, look.row[look.column])) setDataCellValue(look.row, look.column, next);
+    $("#quickLookDialog").close();
+  } catch (error) {
+    $("#quickLookValue").setAttribute("aria-invalid", "true");
+    showToast(error.message, "error");
+  }
+}
+
+function bindQuickLook() {
+  $("#quickLookForm").addEventListener("submit", applyQuickLook);
+  $("#quickLookValue").addEventListener("input", () => $("#quickLookValue").removeAttribute("aria-invalid"));
+  $("#quickLookValue").addEventListener("keydown", (event) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") applyQuickLook(event);
   });
-  copyGroup.append(copyButton, submenu);
-  const openCopySubmenu = () => {
-    clearTimeout(copyGroup.closeTimer);
-    copyGroup.classList.add("open");
-  };
-  const scheduleCopySubmenuClose = () => {
-    clearTimeout(copyGroup.closeTimer);
-    copyGroup.closeTimer = setTimeout(() => copyGroup.classList.remove("open"), 240);
-  };
-  copyGroup.addEventListener("mouseenter", openCopySubmenu);
-  copyGroup.addEventListener("mouseleave", scheduleCopySubmenuClose);
-  copyButton.addEventListener("click", (clickEvent) => {
-    clickEvent.preventDefault();
-    if (!copyButton.disabled) copyGroup.classList.toggle("open");
+  $("#quickLookCopyButton").addEventListener("click", () => void writeClipboard($("#quickLookValue").value).then(() => showToast("Value copied.")));
+  $("#quickLookNullButton").addEventListener("click", () => {
+    const look = state.quickLook;
+    if (look?.editable) setDataCellValue(look.row, look.column, null);
+    $("#quickLookDialog").close();
   });
-  submenu.addEventListener("mouseenter", openCopySubmenu);
-  submenu.addEventListener("mouseleave", scheduleCopySubmenuClose);
-  menu.append(copyGroup);
-  const rect = placeFixedMenu(menu, event.clientX, event.clientY);
-  const submenuWidth = 204;
-  const submenuHeight = 280;
-  copyGroup.classList.toggle("flip-x", rect.left + rect.width + submenuWidth > window.innerWidth - 8);
-  copyGroup.classList.toggle("flip-y", rect.top + rect.height + submenuHeight > window.innerHeight - 8);
+  $("#quickLookJson").addEventListener("click", (event) => {
+    const mode = event.target.closest("[data-json]")?.dataset.json;
+    if (!mode) return;
+    try {
+      const parsed = JSON.parse($("#quickLookValue").value);
+      $("#quickLookValue").value = JSON.stringify(parsed, null, mode === "pretty" ? 2 : 0);
+    } catch {
+      showToast("The value is not valid JSON.", "error");
+    }
+  });
+  $("#quickLookDialog").addEventListener("close", () => {
+    const cell = state.quickLook?.cell;
+    state.quickLook = null;
+    if (cell?.isConnected) cell.focus({ preventScroll: true });
+  });
+}
+
+/** Space: show or hide the right sidebar with the focused row as an editable form. */
+function toggleRowDetail(force) {
+  const open = force ?? !state.inspectorOpen;
+  if (!open) { closeRowInspector(); return; }
+  const item = activeDataSelection()[0];
+  state.inspectorOpen = true;
+  if (item) renderRowInspector(item.row, item.rowIndex);
+  else { setRowInspectorVisible(true); $("#rowInspectorMeta").textContent = "Select a row"; $("#rowInspectorBody").innerHTML = '<div class="empty-state">Select a cell to see its row here.</div>'; }
+  updateApplySelectedState();
 }
 
 async function applyRow(rowKey) {
@@ -5346,23 +5778,80 @@ function renderRowInspector(row, rowIndex = null) {
 
   if (!state.inspectorOpen) { setRowInspectorVisible(false); return; }
   setRowInspectorVisible(true);
-  meta.textContent = `Row ${(state.currentTable.offset || 0) + rowIndex + 1}`;
+  const editable = canEditDataRow(row);
+  meta.textContent = `Row ${formatRowNumber((state.currentTable.offset || 0) + rowIndex + 1)}${row.__pendingInsert ? " · new" : row.__pendingDelete ? " · will be deleted" : editable ? "" : " · read only"}`;
+  // Keep the field being typed in when the sidebar re-renders for the same row.
+  const active = body.contains(document.activeElement) ? document.activeElement.dataset.column : null;
   body.innerHTML = "";
+  const rowKey = dataRowKey(row, rowIndex);
   for (const field of state.currentTable.fields) {
     const item = document.createElement("div");
     item.className = "inspector-field";
     const label = document.createElement("div");
     label.className = "inspector-label";
-    label.textContent = field.name;
-    const value = document.createElement("pre");
-    value.className = "inspector-value";
-    value.textContent = fullValue(row[field.name]);
+    const name = document.createElement("span");
+    name.textContent = field.name;
+    const type = state.currentTableInfo?.columns?.find((column) => column.name === field.name)?.type || "";
+    const typeLabel = document.createElement("small");
+    typeLabel.textContent = type;
+    label.append(name, typeLabel);
+    const changed = state.pendingEdits.some((change) => change.rowKey === rowKey && change.column === field.name);
+    let value;
+    const labels = editable ? enumOptionsForColumn(field.name) : [];
+    if (labels.length) {
+      value = document.createElement("select");
+      value.className = `inspector-value inspector-editor${changed ? " changed" : ""}`;
+      value.dataset.column = field.name;
+      value.setAttribute("aria-label", field.name);
+      const current = row[field.name];
+      const options = current == null || labels.includes(current) ? labels : [current, ...labels];
+      value.innerHTML = [current == null ? '<option value="" disabled>NULL</option>' : "", ...options.map((option) => `<option value="${escapeHtml(option)}">${escapeHtml(option)}</option>`)].join("");
+      value.value = current ?? "";
+      value.addEventListener("change", () => setDataCellValue(row, field.name, value.value, { renderInspector: false }));
+      const setNull = menuButton("NULL", () => setDataCellValue(row, field.name, null), row[field.name] == null);
+      setNull.className = "mini-toggle";
+      setNull.title = `Set ${field.name} to NULL`;
+      label.append(setNull);
+    } else if (editable) {
+      value = document.createElement("textarea");
+      value.className = `inspector-value inspector-editor${changed ? " changed" : ""}`;
+      value.dataset.column = field.name;
+      value.value = editValue(row[field.name]);
+      value.placeholder = row[field.name] == null ? "NULL" : "";
+      value.rows = Math.min(6, Math.max(1, value.value.split("\n").length));
+      value.spellcheck = false;
+      value.setAttribute("aria-label", field.name);
+      value.addEventListener("change", () => {
+        try {
+          const next = parseCellInput(value.value, row[field.name], type);
+          // The sidebar is not re-rendered here: focus may be moving to the next field.
+          if (!sameValue(next, row[field.name])) { setDataCellValue(row, field.name, next, { renderInspector: false }); value.classList.add("changed"); }
+          value.removeAttribute("aria-invalid");
+        } catch (error) {
+          value.setAttribute("aria-invalid", "true");
+          showToast(error.message, "error");
+        }
+      });
+      value.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); value.blur(); }
+        if (event.key === "Escape") { event.preventDefault(); value.value = editValue(row[field.name]); value.blur(); }
+      });
+      const setNull = menuButton("NULL", () => setDataCellValue(row, field.name, null), row[field.name] == null);
+      setNull.className = "mini-toggle";
+      setNull.title = `Set ${field.name} to NULL`;
+      label.append(setNull);
+    } else {
+      value = document.createElement("pre");
+      value.className = `inspector-value${row[field.name] == null ? " null-value" : ""}${changed ? " changed" : ""}`;
+      value.textContent = fullValue(row[field.name]);
+    }
     const copy = menuButton("Copy", () => void copyValue(row[field.name]));
-    copy.className = "tool-button";
+    copy.className = "mini-toggle";
     label.append(copy);
     item.append(label, value);
     body.append(item);
   }
+  if (active) body.querySelector(`[data-column="${CSS.escape(active)}"]`)?.focus();
 }
 
 function filterNeedsSecondValue(operator) {
@@ -5423,6 +5912,8 @@ function renderFilters() {
 
     const value = document.createElement("input");
     value.placeholder = "Value";
+    value.className = "filter-value";
+    value.spellcheck = false;
     value.value = filter.value || "";
     value.addEventListener("input", () => {
       filter.value = value.value;
@@ -5458,15 +5949,32 @@ function renderFilters() {
       saveActiveTabState();
     });
 
+    const applied = !activeTableTab()?.filterDirty && (activeTableTab()?.appliedFilters || []).some((item) => sameFilter(item, filter));
+    const apply = document.createElement("button");
+    apply.type = "button";
+    apply.className = `tool-button filter-row-apply${applied ? " applied" : ""}`;
+    apply.textContent = applied ? "Applied" : "Apply";
+    apply.title = "Apply only this filter (Return)";
+    apply.disabled = !filter.column || Boolean(activeTableTab()?.loading);
+    apply.addEventListener("click", () => applyFilters(state.filterJoin, index));
+
+    const duplicate = document.createElement("button");
+    duplicate.type = "button";
+    duplicate.className = "tool-button filter-row-add";
+    duplicate.title = "Add a copy of this filter (⌘I)";
+    duplicate.setAttribute("aria-label", "Add a copy of this filter");
+    duplicate.innerHTML = '<span data-icon="plus"></span>';
+    duplicate.addEventListener("click", () => addFilter({ ...filter, value: "", value2: "" }, { after: index, focus: true }));
+
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "tool-button filter-row-remove";
-    remove.title = "Remove filter";
+    remove.title = "Remove filter (⇧⌘I)";
     remove.setAttribute("aria-label", "Remove filter");
     remove.innerHTML = '<span data-icon="minus"></span>';
     remove.addEventListener("click", () => removeFilterAt(index));
 
-    row.append(enabled, column, operator, value, value2, remove);
+    row.append(enabled, column, operator, value, value2, apply, duplicate, remove);
     syncOperators();
     syncSecondValue();
     list.append(row);
@@ -5486,8 +5994,9 @@ function renderFilterControls() {
   const checkedCount = state.filters.filter((filter) => filter.enabled !== false).length;
   if (applyButton) {
     applyButton.disabled = state.filters.length === 0 || Boolean(activeTableTab()?.loading) || state.mutationBusy;
-    applyButton.innerHTML = activeTableTab()?.filterDirty ? "Apply filters · Changed" : "Apply filters";
-    applyButton.title = `Apply ${checkedCount} checked filter${checkedCount === 1 ? "" : "s"} with AND (Cmd+Enter)`;
+    applyButton.textContent = activeTableTab()?.filterDirty ? "Apply All ·" : "Apply All";
+    applyButton.classList.toggle("dirty", Boolean(activeTableTab()?.filterDirty));
+    applyButton.title = `Apply ${checkedCount} checked filter${checkedCount === 1 ? "" : "s"} with ${join === "or" ? "OR" : "AND"} (⌘↩)`;
   }
   menu?.querySelectorAll("[data-filter-join]").forEach((button) => {
     const active = button.dataset.filterJoin === join;
@@ -5501,8 +6010,11 @@ function syncFilterBarVisibility() {
   if (!bar) return;
   const tab = activeTableTab();
   const shouldShow = Boolean(tab?.filterBarOpen && state.filters.length > 0);
-  $("#toggleFiltersButton").classList.toggle("active", Boolean(tab?.appliedFilters?.length));
+  const appliedCount = tab?.appliedFilters?.length || 0;
+  $("#toggleFiltersButton").classList.toggle("active", Boolean(appliedCount));
   $("#toggleFiltersButton").setAttribute("aria-expanded", String(shouldShow));
+  $("#filterCount").hidden = !appliedCount;
+  $("#filterCount").textContent = String(appliedCount);
   bar.hidden = !shouldShow;
   if (!bar.hidden) renderFilters();
   closeFilterJoinMenu();
@@ -5519,23 +6031,95 @@ function toggleFilterBar(force, options = {}) {
     saveActiveTabState();
     return;
   }
-  if (shouldShow && options.ensureRow && state.filters.length === 0) {
-    state.filters.push({ enabled: true, column: "", operator: "=", value: "", value2: "" });
-  }
+  if (shouldShow && options.ensureRow && state.filters.length === 0) state.filters.push(newFilter());
   if (tab) tab.filterBarOpen = state.filters.length > 0;
   bar.hidden = !state.filters.length;
   saveActiveTabState();
   syncFilterBarVisibility();
 }
 
-function addFilter() {
-  state.filters.push({ enabled: true, column: "", operator: "=", value: "", value2: "" });
+/** A new filter searches every column, like TablePlus's "Any column" default. */
+function newFilter(template = {}) {
+  const column = template.column ?? "__any__";
+  return { enabled: true, column, operator: template.operator || (column === "__any__" ? "CONTAINS_CI" : "="), value: template.value || "", value2: template.value2 || "" };
+}
+
+function sameFilter(left, right) {
+  return ["column", "operator", "value", "value2"].every((key) => (left?.[key] || "") === (right?.[key] || ""));
+}
+
+function addFilter(template = {}, options = {}) {
+  const index = options.after === undefined ? state.filters.length : options.after + 1;
+  state.filters.splice(index, 0, newFilter(template));
   $("#filterBar").hidden = false;
   markFilterDraftChanged();
   const tab = activeTableTab();
   if (tab) tab.filterBarOpen = true;
   saveActiveTabState();
-  renderFilters();
+  syncFilterBarVisibility();
+  if (options.focus) focusFilterValue(index);
+}
+
+function focusFilterValue(index = 0) {
+  const input = $("#filterList").children[index]?.querySelector(".filter-value");
+  input?.focus();
+  input?.select();
+}
+
+/** Cmd+F in a table: show the filters and put the cursor in the first value, ready to type. */
+function openFilterSearch() {
+  if (!state.currentTable?.fields?.length) return;
+  if (!state.filters.length) state.filters.push(newFilter());
+  const tab = activeTableTab();
+  if (tab) tab.filterBarOpen = true;
+  syncFilterBarVisibility();
+  focusFilterValue(0);
+}
+
+async function clearFilters() {
+  if (!state.currentTable || !canReplaceTableRows() || activeTableTab()?.loading) return;
+  state.filters = [];
+  const tab = activeTableTab();
+  if (tab) Object.assign(tab, { filtersApplied: false, appliedFilters: [], filterBarOpen: false, filterDirty: false });
+  saveActiveTabState();
+  syncFilterBarVisibility();
+  focusGridCell();
+  await openTable(state.currentTable.schema, state.currentTable.table, 0, { force: true });
+}
+
+function focusGridCell() {
+  ($("#dataGrid td.cell-focus") || $("#dataGrid td[tabindex='0']"))?.focus({ preventScroll: true });
+}
+
+/** Filter bar keys from TablePlus: Return applies the row, Cmd+I / Shift+Cmd+I add and remove, Cmd+B ticks, Esc hides. */
+function handleFilterBarKeydown(event) {
+  if (event.isComposing) return;
+  const row = event.target.closest(".filter-row");
+  const index = row ? Array.from($("#filterList").children).indexOf(row) : -1;
+  const mod = event.metaKey || event.ctrlKey;
+  const key = event.key.toLowerCase();
+  const typing = event.target.matches("input:not([type='checkbox'])");
+  if (event.key === "Escape") {
+    event.preventDefault();
+    if (typing && event.target.value) { event.target.value = ""; event.target.dispatchEvent(new Event("input", { bubbles: true })); return; }
+    toggleFilterBar(false);
+    focusGridCell();
+    return;
+  }
+  if (event.key === "Enter" && !mod && typing && index >= 0) {
+    event.preventDefault();
+    void applyFilters(state.filterJoin, index).then(() => focusFilterValue(index));
+    return;
+  }
+  if (!mod) return;
+  const at = index >= 0 ? index : state.filters.length - 1;
+  if (key === "i" && event.shiftKey) { if (at >= 0) void removeFilterAt(at).then(() => focusFilterValue(Math.min(at, state.filters.length - 1))); }
+  else if (key === "i") addFilter({}, { after: at, focus: true });
+  else if (key === "b" && row) { const box = row.querySelector("input[type='checkbox']"); box.checked = !box.checked; box.dispatchEvent(new Event("change", { bubbles: true })); }
+  else if (event.key === "ArrowLeft" && row) row.querySelector("select")?.focus();
+  else if (event.key === "ArrowRight" && row) row.querySelectorAll("select")[1]?.focus();
+  else return;
+  event.preventDefault();
 }
 
 async function removeFilterAt(index = state.filters.length - 1) {
@@ -5554,10 +6138,6 @@ async function removeFilterAt(index = state.filters.length - 1) {
     }
     await openTable(state.currentTable.schema, state.currentTable.table, 0, { force: true });
   }
-}
-
-function removeFilter() {
-  removeFilterAt(state.filters.length - 1);
 }
 
 function closeFilterJoinMenu() {
@@ -5580,13 +6160,15 @@ function setFilterJoin(join) {
   renderFilterControls();
 }
 
-async function applyFilters(join = state.filterJoin) {
+/** Applies every checked filter, or with onlyIndex just that one row (its Apply button or Return). */
+async function applyFilters(join = state.filterJoin, onlyIndex = null) {
   if (!state.currentTable || !canReplaceTableRows() || activeTableTab()?.loading) return;
   setFilterJoin(join);
   closeFilterJoinMenu();
   const tab = activeTableTab();
   if (tab) {
-    tab.appliedFilters = cloneFilters(state.filters).filter((filter) => filter.enabled !== false && filter.column);
+    const chosen = onlyIndex === null ? state.filters.filter((filter) => filter.enabled !== false) : [state.filters[onlyIndex]].filter(Boolean);
+    tab.appliedFilters = cloneFilters(chosen).filter((filter) => filter.column);
     tab.appliedFilterJoin = normalizedFilterJoin(join);
     tab.filtersApplied = tab.appliedFilters.length > 0;
     tab.filterDirty = false;
@@ -6641,7 +7223,7 @@ function renderResults() {
     results.forEach((set, index) => {
       const button = menuButton(`${set.statementLabel || index + 1}${set.statementLabel ? " ·" : "."} ${set.command || "Result"} · ${set.rowCount ?? set.rows?.length ?? 0} rows`, () => {
         sqlTab.activeResultIndex = index; sqlTab.resultSearch = "";
-        state.selectedResultRows = new Set(); state.resultSelectionAnchorIndex = null;
+        state.selectedResultRows = new Set(); state.gridRange.result = null; state.resultSelectionAnchorIndex = null;
         syncActiveSqlResultState(sqlTab); renderResults();
       });
       button.className = `result-set-button ${index === sqlTab.activeResultIndex ? "active" : ""}`;
@@ -6681,35 +7263,23 @@ function renderResults() {
   const wrapper = document.createElement("div"); wrapper.className = "table-scroll";
   const table = document.createElement("table"); table.setAttribute("aria-label", "SQL result rows");
   const header = renderGridHeader(table, result.fields, result, (th, field) => {
-    th.textContent = field.name;
-    th.title = field.name;
+    const name = document.createElement("span");
+    name.className = "column-name";
+    name.textContent = field.name;
+    th.append(name);
+    th.title = `${field.name}\nRight-click to copy the name or values`;
+    th.addEventListener("contextmenu", (event) => { event.preventDefault(); openColumnHeaderMenu(event, field, "result"); });
   });
   const tbody = document.createElement("tbody");
   const visible = result.rows.map((row, rowIndex) => ({ row, rowIndex })).filter(({ row }) => rowMatches(result.fields, row, sqlTab.resultSearch || ""));
-  visible.forEach(({ row, rowIndex }, visibleIndex) => {
+  visible.forEach(({ row, rowIndex }) => {
     const tr = document.createElement("tr"); tr.dataset.rowIndex = String(rowIndex);
     tr.className = state.selectedResultRows.has(rowIndex) ? "selected-row" : "";
-    tr.addEventListener("mousedown", (event) => {
-      if (event.button !== 0 || event.target.closest("button, input, textarea, select")) return;
-      event.preventDefault(); selectResultRow(rowIndex, selectionModeFromEvent(event));
-      state.dragSelection = event.shiftKey ? null : { source: "result", mode: "add" };
-    });
-    tr.addEventListener("mouseenter", () => { if (state.dragSelection?.source === "result") selectResultRow(rowIndex, "add"); });
-    tr.addEventListener("click", (event) => {
-      if (event.metaKey || event.ctrlKey || event.shiftKey || event.target.closest("button")) return;
-      event.target.closest("td")?.focus({ preventScroll: true });
-      if (event.detail === 1) toggleExpandedRow(tr, row, result.fields, "result");
-    });
-    tr.addEventListener("contextmenu", (event) => {
-      event.preventDefault(); state.activeGridSource = "result";
-      if (!state.selectedResultRows.has(rowIndex)) selectResultRow(rowIndex, "single");
-      openGridContextMenu(event, "result", row);
-    });
-    result.fields.forEach((field, columnIndex) => {
+    result.fields.forEach((field) => {
       const td = document.createElement("td"); td.dataset.column = field.name;
-      td.tabIndex = visibleIndex === 0 && columnIndex === 0 ? 0 : -1;
+      td.tabIndex = -1;
       td.textContent = cellValue(row[field.name]);
-      td.title = `${field.name} · Click or press Enter to expand full row`;
+      if (row[field.name] == null) td.classList.add("null-cell");
       td.addEventListener("keydown", (event) => handleCellNavigation(event, td, tr, row, result.fields, "result"));
       tr.append(td);
     });
@@ -6718,6 +7288,8 @@ function renderResults() {
   if (!visible.length) appendGridEmpty(tbody, result.fields.length, sqlTab.resultSearch ? "No matching result rows." : "Query completed successfully with zero rows.", sqlTab.resultSearch ? () => { sqlTab.resultSearch = ""; renderResults(); } : null);
   if (sqlTab.resultSearch) $("#resultMeta").textContent = `${visible.length} of ${result.rows.length} rows`;
   table.append(...header, tbody); wrapper.append(table); body.append(wrapper);
+  bindGridPointer(table, "result");
+  paintGridRange("result");
 }
 
 function renderResultChart(body, result, tab) {
@@ -7558,7 +8130,7 @@ async function runSql(sql, options = {}) {
     sqlTab.resultView = data.errors.length && !sqlTab.resultSets.some((result) => result.fields?.length) ? "message" : "data";
     pushHistory(sql, { status: data.errors.length ? "error" : "ok", elapsedMs: data.elapsedMs, rowCount, error: data.errors[0]?.message || "" });
     if (current()) {
-      state.selectedResultRows = new Set();
+      state.selectedResultRows = new Set(); state.gridRange.result = null;
       state.resultSelectionAnchorIndex = null;
       syncActiveSqlResultState(sqlTab);
       renderResults();
@@ -8211,11 +8783,6 @@ function bindEvents() {
   });
   $("#objectSearch").addEventListener("input", renderSchema);
   $("#favoriteSearch").addEventListener("input", renderFavorites);
-  $("#gridSearch").addEventListener("input", () => {
-    const tab = activeTableTab();
-    if (tab) tab.gridSearch = $("#gridSearch").value;
-    if (state.currentTable) renderDataGrid(state.currentTable, true);
-  });
   $("#openDatabaseButton").addEventListener("click", openDatabaseDialog);
   $("#refreshSchemaButton").addEventListener("click", refreshSchema);
   $("#schemaSelect").addEventListener("change", (event) => {
@@ -8252,8 +8819,8 @@ function bindEvents() {
   $("#refreshDataButton").addEventListener("click", () => refreshCurrentDataTable());
   $("#prevPageButton").addEventListener("click", () => loadTablePage("prev"));
   $("#nextPageButton").addEventListener("click", () => loadTablePage("next"));
-  $("#addFilterButton").addEventListener("click", addFilter);
-  $("#removeFilterButton").addEventListener("click", removeFilter);
+  $("#clearFiltersButton").addEventListener("click", () => void clearFilters());
+  $("#filterBar").addEventListener("keydown", handleFilterBarKeydown);
   $("#applyFiltersButton").addEventListener("click", () => applyFilters("and"));
   $("#filterJoinMenuButton").addEventListener("click", openFilterJoinMenu);
   $("#filterJoinMenu").addEventListener("click", (event) => {
@@ -8475,6 +9042,7 @@ function bindEvents() {
   window.desktopApi?.onAppShortcut?.((shortcut) => handleWorkspaceKeydown({ ...shortcut, key: shortcut.key, metaKey: true, ctrlKey: false, defaultPrevented: false, preventDefault() {}, target: document.activeElement }));
   document.addEventListener("pointerdown", (event) => {
     if (!event.target.closest("#gridContextMenu")) closeGridContextMenu();
+    if (!event.target.closest("#columnsPopover, #columnsButton")) toggleColumnsPopover(false);
     if (!event.target.closest("#filterJoinMenu") && !event.target.closest("#filterJoinMenuButton")) closeFilterJoinMenu();
     if (!event.target.closest("#sqlGenerationMenu") && !event.target.closest("#magicButton")) closeSqlGenerationMenu();
     if (!event.target.closest("#favoriteMenu") && !event.target.closest(".favorite-menu-button")) closeFavoriteMenu();
@@ -8592,26 +9160,6 @@ function updateExpandedRow(tr, row, fields, source) {
     const value = document.createElement("pre");
     value.className = row[field.name] == null ? "null-value" : "";
     value.textContent = row[field.name] === "" ? "(empty string)" : fullValue(row[field.name]);
-    if (source === "data" && !state.mutationBusy && !row.__pendingDelete && (state.currentTable?.primaryKey?.length || row.__pendingInsert)) {
-      const edit = menuButton("Edit", () => {
-        const target = Array.from(tr.cells).find((td) => td.dataset.column === field.name);
-        const index = state.currentTable.rows.indexOf(row);
-        openTextCellInputEditor(target, field, row, index, dataRowKey(row, index), rowPkValues(row));
-      });
-      edit.className = "tool-button";
-      edit.setAttribute("aria-label", `Edit ${field.name}`);
-      const setNull = menuButton("Set NULL", () => {
-        const index = state.currentTable.rows.indexOf(row);
-        recordCellEdit({ row, rowIndex: index, rowKey: dataRowKey(row, index), pkValues: rowPkValues(row), column: field.name, value: null });
-        const target = Array.from(tr.cells).find((td) => td.dataset.column === field.name);
-        renderCellValue(target, field, row, cellValue(null));
-        target.classList.add("changed");
-        updateExpandedRow(tr, row, fields, source);
-      });
-      setNull.className = "tool-button";
-      setNull.setAttribute("aria-label", `Set ${field.name} to NULL`);
-      actions.append(edit, setNull);
-    }
     item.append(head, value, actions);
     panel.append(item);
   });
@@ -8623,43 +9171,65 @@ function updateExpandedRow(tr, row, fields, source) {
   tr.after(detail);
 }
 
+/** Tab / Shift+Tab: next or previous cell, wrapping across rows. */
 function focusAdjacentCell(cell, dx, dy) {
-  const row = cell.closest("tr");
-  const rows = Array.from(row.parentElement.children).filter((item) => item.matches("tr[data-row-key], tr[data-row-index]"));
-  let y = rows.indexOf(row) + dy;
-  let x = Array.from(row.cells).indexOf(cell) + dx;
-  if (x >= row.cells.length) { x = 0; y++; }
-  if (x < 0) { x = row.cells.length - 1; y--; }
-  const target = rows[y]?.cells[x];
-  if (target) {
-    cell.tabIndex = -1;
-    target.tabIndex = 0;
-    const targetRow = rows[y];
-    if (targetRow.dataset.rowKey) {
-      const item = visibleDataGridItems(state.currentTable).find((item) => item.rowKey === targetRow.dataset.rowKey);
-      if (item) selectDataGridRow(item.row, item.rowIndex, item.rowKey, visibleDataGridItems(state.currentTable), "single", { showInspector: false });
-    } else selectResultRow(Number(targetRow.dataset.rowIndex), "single");
-    target.focus({ preventScroll: true });
-    target.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }
+  const hit = gridCellPosition(cell);
+  if (!hit) return;
+  const rows = gridRows(hit.source);
+  const cols = hit.tr.cells.length;
+  let { row, col } = hit.pos;
+  col += dx;
+  if (col >= cols) { col = 0; row++; }
+  if (col < 0) { col = cols - 1; row--; }
+  row += dy;
+  if (row < 0 || row >= rows.length) return;
+  setGridRange(hit.source, { row, col }, { row, col });
 }
 
+/**
+ * Grid keys, as in TablePlus: arrows move (Shift extends), Cmd+arrows jump to the edge or change page,
+ * Return edits, Space opens the row sidebar, Cmd+Return opens Quick Look, Option+Return sets a value.
+ */
 function handleCellNavigation(event, cell, tr, row, fields, source, edit = null) {
   if (isTextEditingTarget(event.target) || event.target !== cell) return;
-  const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
-  if (directions[event.key] && !(event.metaKey || event.ctrlKey || event.altKey)) {
+  const mod = event.metaKey || event.ctrlKey;
+  const rows = gridRows(source);
+  const here = { row: rows.indexOf(tr), col: cell.cellIndex };
+  const saved = state.gridRange[source];
+  const range = saved && saved.focus.row === here.row && saved.focus.col === here.col ? saved : { anchor: here, focus: here };
+  const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+  if (arrow && !event.altKey) {
     event.preventDefault();
-    focusAdjacentCell(cell, ...directions[event.key]);
-  } else if (event.key === "Enter" || event.key === " ") {
+    if (mod && source === "data" && arrow[0]) {
+      const direction = arrow[0] > 0 ? "next" : "prev";
+      if (!$(direction === "next" ? "#nextPageButton" : "#prevPageButton").disabled) void loadTablePage(direction);
+      return;
+    }
+    const total = { rows: rows.length, cols: tr.cells.length };
+    const focus = mod
+      ? { row: arrow[1] ? (arrow[1] > 0 ? total.rows - 1 : 0) : range.focus.row, col: arrow[0] ? (arrow[0] > 0 ? total.cols - 1 : 0) : range.focus.col }
+      : moveCell(range.focus, arrow[0], arrow[1], total.rows, total.cols);
+    setGridRange(source, event.shiftKey ? range.anchor : focus, focus);
+    return;
+  }
+  if (event.key === "Tab" && !mod) {
     event.preventDefault();
-    toggleExpandedRow(tr, row, fields, source);
-  } else if (event.key === "F2" && edit) {
-    event.preventDefault(); edit();
+    focusAdjacentCell(cell, event.shiftKey ? -1 : 1, 0);
+  } else if (event.key === "Enter" && mod) {
+    event.preventDefault();
+    openQuickLook(source, tr, cell);
+  } else if (event.key === "Enter" && event.altKey) {
+    event.preventDefault();
+    if (edit) openSetValueMenu(cell);
+  } else if (event.key === "Enter" || event.key === "F2") {
+    event.preventDefault();
+    if (edit) edit(); else openQuickLook(source, tr, cell);
+  } else if (event.key === " " && !mod) {
+    event.preventDefault();
+    if (source === "data") toggleRowDetail(); else toggleExpandedRow(tr, row, fields, source);
   } else if (event.key === "Escape") {
-    event.preventDefault(); toggleExpandedRow(tr, row, fields, source, false);
-  } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c"
-    && (event.altKey || (!event.shiftKey && selectionForSource(source).rows.length <= 1))) {
-    event.preventDefault(); event.stopPropagation(); void copyValue(row[cell.dataset.column]);
+    if (tr.classList.contains("expanded-row")) toggleExpandedRow(tr, row, fields, source, false);
+    else if (saved && !saved.rowMode && rectCellCount(rectOf(saved.anchor, saved.focus)) > 1) setGridRange(source, here, here);
   }
 }
 
@@ -8768,10 +9338,20 @@ async function cancelCurrentQuery() {
   } catch (error) { showToast(error.message, "error"); }
   finally { tab.cancelling = false; updateQueryControls(); }
 }
-function focusContextSearch() {
-  if (workspaceMode() === "data") { $("#gridSearch").focus(); $("#gridSearch").select(); }
-  else if (workspaceMode() === "structure") $("#structureColumnSearch")?.focus();
-  else { $("#resultSearch").focus(); $("#resultSearch").select(); }
+let sqlFind = null;
+
+/**
+ * Cmd+F follows the context, as in TablePlus: filters in a table (Option+Cmd+F: columns to show),
+ * the column search in Structure, find in the SQL editor (Option+Cmd+F: replace), the row search in results.
+ */
+function focusContextSearch(alt = false) {
+  const mode = workspaceMode();
+  if (mode === "data") { if (alt) toggleColumnsPopover(true); else openFilterSearch(); return; }
+  if (mode === "structure") { $("#structureColumnSearch")?.focus(); $("#structureColumnSearch")?.select(); return; }
+  if (mode !== "sql") return;
+  const search = $("#resultSearch");
+  if (!alt && document.activeElement?.closest?.(".results-pane") && !search.hidden) { search.focus(); search.select(); return; }
+  sqlFind?.open(alt);
 }
 function cycleWorkspaceTab(direction) {
   const sql = workspaceMode() === "sql";
@@ -8805,24 +9385,34 @@ function commandList() {
     { label: "Cancel running query", keys: "⌘.", run: cancelCurrentQuery, disabled: !activeSqlTab()?.running },
     { label: "Format SQL", keys: "⌥⌘L", run: formatSql },
     { label: "Focus SQL editor", keys: "⌘L", run: () => { showSqlMode(); $("#sqlEditor").focus(); } },
-    { label: "Search rows or structure", keys: "⌘F", run: focusContextSearch },
+    { label: "Find: filter rows, search SQL, columns or results", keys: "⌘F", run: () => focusContextSearch() },
+    { label: "Find and replace in SQL", keys: "⌥⌘F", run: () => { showSqlMode(); sqlFind?.open(true); } },
     { label: "Go to table, query or connection", keys: "⌘P", run: () => setTimeout(() => openCommands(""), 0) },
     { label: "Command palette", keys: "⌘K", run: () => setTimeout(() => openCommands(">"), 0) },
     { label: "Filter sidebar objects", keys: "", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("connections"); $("#objectSearch").focus(); } },
-    { label: "Database filters", keys: "⇧⌘F", run: () => { showDataMode(); toggleFilterBar(true, { ensureRow: true }); }, disabled: !state.currentTable },
+    { label: "Columns to show", keys: "⌥⌘F", run: () => { showDataMode(); toggleColumnsPopover(true); }, disabled: !state.currentTable?.fields?.length },
+    { label: "Quick Look cell value", keys: "⌘↩", run: () => { const cell = focusedGridCell(); if (cell) openQuickLook(gridSourceOf(cell), cell.closest("tr"), cell); }, disabled: !focusedGridCell() },
+    { label: "Row detail sidebar", keys: "Space", run: () => { showDataMode(); toggleRowDetail(); }, disabled: !state.currentTable?.fields?.length },
+    { label: "Previous page", keys: "⌘←", run: () => loadTablePage("prev"), disabled: !state.currentTable || state.currentTable.offset <= 0 },
+    { label: "Next page", keys: "⌘→", run: () => loadTablePage("next"), disabled: !state.currentTable?.hasMore },
     { label: "Refresh current table or structure", keys: "⌘R", run: refreshCurrentDataTable, disabled: !state.currentTable },
     { label: "Save pending changes / favorite SQL", keys: "⌘S", run: saveCurrentContext },
     { label: "Discard pending row changes", keys: "", run: () => discardPendingEdits(), disabled: !state.pendingEdits.length && !state.pendingObjectDeletes.length },
-    { label: "Insert row using database defaults", keys: "⇧⌘N", run: addEmptyRow, disabled: !canInsertRows() },
+    { label: "Insert row using database defaults", keys: "⌘I", run: addEmptyRow, disabled: !canInsertRows() },
+    { label: "Duplicate selected rows", keys: "⌘D", run: duplicateSelectedRows, disabled: !activeDataSelection().length },
     { label: "Undo last pending edit", keys: "⌘Z", run: undoPendingEdit, disabled: !state.pendingEdits.length },
     { label: "Preview SQL for pending changes", keys: "⇧⌘P", run: () => commitEdits(state.pendingEdits, state.pendingObjectDeletes, { preview: true }), disabled: !state.pendingEdits.length && !state.pendingObjectDeletes.length },
     { label: "Import SQL, CSV or JSON file…", keys: "", run: openImportDialog, disabled: !activeConnection() },
-    { label: "Collapse all expanded rows", keys: "⇧⌘L", run: collapseAllRows },
+    { label: "Collapse expanded result rows", keys: "⇧⌘L", run: collapseAllRows },
     { label: "Toggle sidebar", keys: "⌘B", run: toggleSidebar },
     { label: "New connection", keys: "⌥⌘N", run: () => openConnectionDialog() },
     { label: "Settings", keys: "⌘,", run: () => { document.body.classList.remove("sidebar-collapsed"); setView("settings"); } },
     { label: "Keyboard shortcuts", keys: "⌘/", run: () => $("#shortcutsDialog").showModal() }
   ];
+}
+function focusedGridCell(source = state.activeGridSource) {
+  const range = state.gridRange[source || "data"];
+  return range ? gridRows(source || "data")[range.focus.row]?.cells[range.focus.col] || null : null;
 }
 function collapseAllRows() {
   $$(".row-detail").forEach((row) => row.remove());
@@ -8972,7 +9562,8 @@ function handleWorkspaceKeydown(event) {
     else if (key === "p") action = () => openCommands("");
     else if (key === "z" && !event.shiftKey && workspaceMode() === "data" && !isTextEditingTarget(event.target) && state.pendingEdits.length) action = undoPendingEdit;
     else if (key === "l") action = event.shiftKey ? collapseAllRows : event.altKey ? formatSql : () => { showSqlMode(); $("#sqlEditor").focus(); };
-    else if (key === "f") action = event.shiftKey ? () => { if (state.currentTable) { showDataMode(); toggleFilterBar(true, { ensureRow: true }); } } : focusContextSearch;
+    else if (key === "f") action = () => focusContextSearch(event.altKey);
+    else if (key === "i" && !event.shiftKey && workspaceMode() === "data" && !isTextEditingTarget(event.target)) action = addEmptyRow;
     else if (key === "s") action = saveCurrentContext;
     else if (key === "r") action = refreshCurrentDataTable;
     else if (key === ".") action = cancelCurrentQuery;
@@ -8983,6 +9574,12 @@ function handleWorkspaceKeydown(event) {
     if (key === "a" && !isTextEditingTarget(event.target) && selectAllRowsForCurrentContext(event)) { event.preventDefault(); return; }
   }
   if (handleGridKeyboardShortcut(event)) return;
+  // Space with nothing focused still toggles the row sidebar.
+  if (event.key === " " && !mod && workspaceMode() === "data" && event.target === document.body && state.currentTable?.fields?.length) {
+    event.preventDefault();
+    toggleRowDetail();
+    return;
+  }
   if (["Delete", "Backspace"].includes(event.key) && !isTextEditingTarget(event.target)) {
     if (workspaceMode() === "data" && activeDataSelection().length) { event.preventDefault(); markSelectedRowsForDelete(); }
   }
@@ -9007,12 +9604,27 @@ function initWorkspaceUx() {
   $("#undoEditButton").addEventListener("click", undoPendingEdit);
   $("#previewEditsButton").addEventListener("click", () => void commitEdits(state.pendingEdits, state.pendingObjectDeletes, { preview: true }));
   $("#addRowButton").addEventListener("click", addEmptyRow);
-  $("#deleteRowsButton").addEventListener("click", () => markSelectedRowsForDelete());
-  $("#inspectRowButton").addEventListener("click", () => { const item = activeDataSelection()[0]; if (item) { state.inspectorOpen = true; renderRowInspector(item.row, item.rowIndex); } });
-  $("#toggleFiltersButton").addEventListener("click", () => toggleFilterBar(undefined, { ensureRow: true }));
-  $("#collapseRowsButton").addEventListener("click", collapseAllRows);
+  $("#inspectRowButton").addEventListener("click", () => toggleRowDetail());
+  $("#toggleFiltersButton").addEventListener("click", () => { if ($("#filterBar").hidden) openFilterSearch(); else { toggleFilterBar(false); focusGridCell(); } });
+  $("#columnsButton").addEventListener("click", () => toggleColumnsPopover());
+  $("#columnsSearch").addEventListener("input", renderColumnsPopover);
+  $("#showAllColumnsButton").addEventListener("click", () => setHiddenColumns([]));
+  $("#columnsPopover").addEventListener("keydown", (event) => { if (event.key === "Escape") { event.preventDefault(); toggleColumnsPopover(false); $("#columnsButton").focus(); } });
+  bindGridPointer($("#dataGrid"), "data");
+  // Double-click below the last row adds one, as in TablePlus.
+  $("#dataGridScroll").addEventListener("dblclick", (event) => {
+    if (event.target.closest("tbody tr, thead") || workspaceMode() !== "data" || !canInsertRows() || state.mutationBusy) return;
+    addEmptyRow();
+  });
+  bindQuickLook();
+  sqlFind = attachSqlFind({
+    editor: $("#sqlEditor"), layer: $("#sqlFindLayer"), bar: $("#sqlFindBar"),
+    input: $("#sqlFindInput"), replaceInput: $("#sqlReplaceInput"), replaceRow: $("#sqlFindReplaceRow"), replaceToggle: $("#sqlFindReplaceToggle"),
+    count: $("#sqlFindCount"), toggles: { matchCase: $("#sqlFindCase"), wholeWord: $("#sqlFindWord"), regex: $("#sqlFindRegex") },
+    prev: $("#sqlFindPrev"), next: $("#sqlFindNext"), replaceOne: $("#sqlReplaceOne"), replaceAll: $("#sqlReplaceAll"), close: $("#sqlFindClose")
+  });
   $("#discardStructureButton").addEventListener("click", () => { if (hasStructureChanges() && confirm("Discard pending structure changes?")) renderStructure(state.currentTableInfo); });
-  $("#resultSearch").addEventListener("input", () => { activeSqlTab().resultSearch = $("#resultSearch").value; state.selectedResultRows = new Set(); renderResults(); });
+  $("#resultSearch").addEventListener("input", () => { activeSqlTab().resultSearch = $("#resultSearch").value; state.selectedResultRows = new Set(); state.gridRange.result = null; renderResults(); });
   $("#sqlEditor").setAttribute("aria-label", "SQL editor");
   $("#sqlEditor").addEventListener("input", persistSqlDrafts);
   document.addEventListener("mouseup", saveLayout);

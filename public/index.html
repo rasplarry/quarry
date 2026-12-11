@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/workspace-theme.css" />
     <link rel="stylesheet" href="/features.css" />
+    <link rel="stylesheet" href="/grid.css" />
     <link rel="stylesheet" href="/erd.css" />
     <link rel="stylesheet" href="/admin.css" />
   </head>
@@ -284,7 +285,26 @@
           </div>
           <div class="sql-tab-bar" id="sqlTabBar"></div>
           <div class="sql-editor-wrap">
+            <div class="sql-autocomplete-ghost sql-find-layer" id="sqlFindLayer" aria-hidden="true"></div>
             <div class="sql-autocomplete-ghost" id="sqlAutocompleteGhost" aria-hidden="true"></div>
+            <div class="sql-find-bar" id="sqlFindBar" role="search" aria-label="Find in SQL" hidden>
+              <div class="sql-find-row">
+                <button class="icon-button sql-find-expand" id="sqlFindReplaceToggle" type="button" title="Toggle replace (⌥⌘F)" aria-label="Toggle replace" aria-expanded="false"><span data-icon="chevronRight"></span></button>
+                <input id="sqlFindInput" type="text" placeholder="Find" aria-label="Find" spellcheck="false" autocomplete="off" />
+                <button type="button" class="mini-toggle" id="sqlFindCase" aria-pressed="false" title="Match case">Aa</button>
+                <button type="button" class="mini-toggle" id="sqlFindWord" aria-pressed="false" title="Whole word">ab</button>
+                <button type="button" class="mini-toggle" id="sqlFindRegex" aria-pressed="false" title="Regular expression">.*</button>
+                <span class="sql-find-count" id="sqlFindCount" aria-live="polite"></span>
+                <button class="icon-button" id="sqlFindPrev" type="button" title="Previous match (⇧↩)" aria-label="Previous match"><span data-icon="chevronLeft"></span></button>
+                <button class="icon-button" id="sqlFindNext" type="button" title="Next match (↩)" aria-label="Next match"><span data-icon="chevronRight"></span></button>
+                <button class="icon-button" id="sqlFindClose" type="button" title="Close (Esc)" aria-label="Close find"><span data-icon="x"></span></button>
+              </div>
+              <div class="sql-find-row" id="sqlFindReplaceRow" hidden>
+                <input id="sqlReplaceInput" type="text" placeholder="Replace" aria-label="Replace with" spellcheck="false" autocomplete="off" />
+                <button class="tool-button" id="sqlReplaceOne" type="button" title="Replace (↩)">Replace</button>
+                <button class="tool-button" id="sqlReplaceAll" type="button" title="Replace all (⌘↩)">All</button>
+              </div>
+            </div>
             <textarea id="sqlEditor" spellcheck="false">select current_timestamp;</textarea>
           </div>
           <div class="sql-generation-review" id="sqlGenerationReview" hidden>
@@ -313,38 +333,7 @@
 
         <section class="data-pane" id="dataPane" hidden>
           <div class="data-tab-bar" id="dataTabBar"></div>
-          <div class="data-topline">
-            <div class="table-identity">
-              <span data-icon="table" class="table-identity-icon" aria-hidden="true"></span>
-              <div class="table-identity-text">
-                <strong id="tableTitle">No table selected</strong>
-                <span id="tableSubtitle"></span>
-              </div>
-            </div>
-            <div class="table-actions">
-              <span id="dataElapsed" class="elapsed-pill">No query</span>
-              <button class="tool-button refresh-data-action" id="refreshDataButton" title="Refresh current rows" aria-label="Refresh current rows" disabled>
-                <span data-icon="refresh"></span>
-              </button>
-              <button class="tool-button" id="tableInfoButton" title="Table info" aria-label="Table info" disabled>
-                <span data-icon="info"></span>
-                Info
-              </button>
-              <div class="search-wrap inline">
-                <span data-icon="search"></span>
-                <input id="gridSearch" type="search" placeholder="Filter visible rows" />
-              </div>
-            </div>
-          </div>
-          <div class="grid-tools" role="toolbar" aria-label="Table actions">
-            <button class="tool-button" id="toggleFiltersButton" title="Database filters (Cmd/Ctrl+Shift+F)"><span data-icon="filter"></span>Filters</button>
-            <button class="tool-button" id="addRowButton" title="New row (Cmd/Ctrl+Shift+N)" disabled><span data-icon="plus"></span>Row</button>
-            <button class="tool-button" id="deleteRowsButton" title="Mark selected rows for deletion" disabled><span data-icon="trash"></span>Delete</button>
-            <button class="tool-button" id="inspectRowButton" disabled><span data-icon="info"></span>Inspector</button>
-            <button class="tool-button" id="collapseRowsButton" title="Collapse all rows (Cmd/Ctrl+Shift+L)"><span data-icon="align"></span>Collapse rows</button>
-            <span class="grid-hint">Click row to expand · Double-click / F2 to edit</span>
-          </div>
-          <div class="filter-bar" id="filterBar" hidden>
+          <div class="filter-bar" id="filterBar" role="search" aria-label="Row filters" hidden>
             <div class="filter-list" id="filterList"></div>
             <button class="filter-sql-preview" id="filterSqlPreview" type="button" title="Open this query in a new SQL tab" hidden>
               <span data-icon="code"></span>
@@ -352,8 +341,7 @@
             </button>
             <div class="filter-actions">
               <div class="filter-apply-group">
-                <button class="primary-button" id="applyFiltersButton" type="button" title="Apply checked filters with AND (Cmd+Enter)">
-                  <span data-icon="check"></span>
+                <button class="primary-button" id="applyFiltersButton" type="button" title="Apply all checked filters with AND (⌘↩)">
                   Apply All
                 </button>
                 <button class="tool-button filter-join-button" id="filterJoinMenuButton" type="button" title="Choose filter join mode" aria-label="Choose filter join mode">
@@ -370,20 +358,13 @@
                   </button>
                 </div>
               </div>
-              <span class="filter-shortcuts">⌘↩ AND · ⇧⌘↩ OR</span>
-              <div class="filter-edit-actions">
-                <button class="tool-button" id="addFilterButton" type="button" title="Add filter" aria-label="Add filter">
-                  <span data-icon="plus"></span>
-                </button>
-                <button class="tool-button" id="removeFilterButton" type="button" title="Remove last filter" aria-label="Remove last filter">
-                  <span data-icon="minus"></span>
-                </button>
-              </div>
+              <button class="tool-button" id="clearFiltersButton" type="button" title="Remove every filter and reload the table">Clear</button>
+              <span class="filter-shortcuts">↩ Apply · ⌘I Add · ⇧⌘I Remove · ⌘B Check · Esc Hide</span>
             </div>
           </div>
           <div class="table-scroll">
             <div class="data-main">
-              <div class="table-scroll-inner">
+              <div class="table-scroll-inner" id="dataGridScroll">
                 <table id="dataGrid" aria-label="Table data"></table>
               </div>
               <div class="inspector-resizer" id="inspectorResizer" title="Resize inspector" hidden></div>
@@ -391,7 +372,7 @@
                 <div class="inspector-header">
                   <strong>Row</strong>
                   <span id="rowInspectorMeta">Select a row</span>
-                  <button class="icon-button" id="closeRowInspectorButton" type="button" title="Close row detail" aria-label="Close row detail">
+                  <button class="icon-button" id="closeRowInspectorButton" type="button" title="Close row detail (Space)" aria-label="Close row detail">
                     <span data-icon="x"></span>
                   </button>
                 </div>
@@ -399,25 +380,28 @@
               </aside>
             </div>
           </div>
-          <div class="data-footer">
-            <span id="pageInfo">Rows 0-0</span>
-            <span id="pendingStatus" role="status">No pending changes</span>
-            <div class="pager-actions">
-              <button class="tool-button" id="undoEditButton" type="button" title="Undo last pending edit (Cmd/Ctrl+Z)" aria-label="Undo last pending edit" disabled><span data-icon="undo"></span></button>
-              <button class="tool-button" id="discardEditsButton" disabled>Discard</button>
-              <button class="tool-button" id="previewEditsButton" type="button" title="Preview the SQL that Save will run (Cmd/Ctrl+Shift+P)" disabled><span data-icon="code"></span>SQL</button>
-              <button class="primary-button" id="applySelectedButton" type="button" disabled>
-                <span data-icon="save"></span>
-                Save
-              </button>
-              <button class="tool-button" id="prevPageButton" type="button" disabled>
-                <span data-icon="chevronLeft"></span>
-                Prev
-              </button>
-              <button class="tool-button" id="nextPageButton" type="button" disabled>
-                Next
-                <span data-icon="chevronRight"></span>
-              </button>
+          <div class="data-footer" id="dataFooter">
+            <div class="footer-group">
+              <button class="footer-button" id="addRowButton" type="button" title="New row (⌘I)" disabled><span data-icon="plus"></span>Row</button>
+              <button class="footer-button" id="toggleFiltersButton" type="button" title="Filters (⌘F)" aria-expanded="false"><span data-icon="filter"></span>Filters<span class="footer-count" id="filterCount" hidden></span></button>
+              <button class="footer-button" id="columnsButton" type="button" title="Columns to show (⌥⌘F)" aria-expanded="false"><span data-icon="columns"></span>Columns<span class="footer-count" id="hiddenColumnCount" hidden></span></button>
+              <button class="footer-button icon-only" id="inspectRowButton" type="button" title="Row detail (Space)" aria-label="Row detail" aria-pressed="false" disabled><span data-icon="layers"></span></button>
+              <button class="footer-button icon-only" id="tableInfoButton" type="button" title="Table info" aria-label="Table info" disabled><span data-icon="info"></span></button>
+            </div>
+            <div class="footer-pending" id="footerPending">
+              <span id="pendingStatus" role="status">No pending changes</span>
+              <button class="footer-button icon-only" id="undoEditButton" type="button" title="Undo last pending edit (⌘Z)" aria-label="Undo last pending edit" disabled><span data-icon="undo"></span></button>
+              <button class="footer-button" id="discardEditsButton" type="button" disabled>Discard</button>
+              <button class="footer-button" id="previewEditsButton" type="button" title="Preview the SQL that Save will run (⇧⌘P)" disabled><span data-icon="code"></span>SQL</button>
+              <button class="primary-button footer-save" id="applySelectedButton" type="button" title="Commit changes (⌘S)" disabled><span data-icon="save"></span>Save</button>
+            </div>
+            <div class="footer-group footer-paging">
+              <span class="footer-note" id="gridAccess"></span>
+              <span class="footer-note" id="dataElapsed">No query</span>
+              <span class="footer-rows" id="pageInfo">Rows 0-0</span>
+              <button class="footer-button icon-only" id="refreshDataButton" type="button" title="Refresh (⌘R)" aria-label="Refresh rows" disabled><span data-icon="refresh"></span></button>
+              <button class="footer-button icon-only" id="prevPageButton" type="button" title="Previous page (⌘←)" aria-label="Previous page" disabled><span data-icon="chevronLeft"></span></button>
+              <button class="footer-button icon-only" id="nextPageButton" type="button" title="Next page (⌘→)" aria-label="Next page" disabled><span data-icon="chevronRight"></span></button>
             </div>
           </div>
         </section>
@@ -847,6 +831,35 @@
       </form>
     </dialog>
 
+    <dialog id="quickLookDialog" class="quick-look-dialog">
+      <form method="dialog" class="dialog-card" id="quickLookForm">
+        <div class="dialog-header">
+          <div>
+            <h2 id="quickLookTitle">Quick Look</h2>
+            <p id="quickLookSubtitle"></p>
+          </div>
+          <button class="icon-button dialog-close" type="button" aria-label="Close">
+            <span data-icon="x"></span>
+          </button>
+        </div>
+        <div class="quick-look-tools">
+          <div class="segmented-control" id="quickLookJson" role="group" aria-label="JSON layout" hidden>
+            <button type="button" data-json="pretty">Pretty</button>
+            <button type="button" data-json="minify">Minify</button>
+          </div>
+          <span class="field-hint" id="quickLookHint"></span>
+        </div>
+        <textarea id="quickLookValue" spellcheck="false" aria-label="Cell value"></textarea>
+        <div class="dialog-actions">
+          <button class="tool-button" id="quickLookCopyButton" type="button"><span data-icon="copy"></span>Copy</button>
+          <button class="tool-button" id="quickLookNullButton" type="button">Set NULL</button>
+          <span class="dialog-actions-spacer"></span>
+          <button class="tool-button dialog-close" type="button">Close</button>
+          <button class="primary-button" id="quickLookApplyButton" type="submit" title="Stage this value (⌘↩)">Apply</button>
+        </div>
+      </form>
+    </dialog>
+
     <dialog id="deleteOptionsDialog">
       <form method="dialog" class="dialog-card compact" id="deleteOptionsForm">
         <div class="dialog-header">
@@ -908,6 +921,14 @@
     </dialog>
 
     <div class="grid-context-menu" id="gridContextMenu" hidden></div>
+    <div class="columns-popover" id="columnsPopover" role="dialog" aria-label="Columns to show" hidden>
+      <input id="columnsSearch" type="search" placeholder="Search columns" aria-label="Search columns" />
+      <div class="columns-list" id="columnsList"></div>
+      <div class="columns-actions">
+        <span id="columnsSummary"></span>
+        <button class="link-button" id="showAllColumnsButton" type="button">Show all</button>
+      </div>
+    </div>
     <div class="schema-create-menu connection-menu" id="schemaCreateMenu" hidden>
       <button type="button" data-action="table">New Table</button>
       <button type="button" data-action="view">New View</button>

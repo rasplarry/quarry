@@ -76,13 +76,16 @@ The AI SQL feature is optional. When enabled, Quarry sends the selected prompt, 
 
 ## Workspace interaction
 
-- Click a data or SQL result row to expand every field below it. Values wrap without a height cutoff; JSON is formatted. Each field has a copy action. The optional Inspector opens only when requested.
-- Use arrow keys to move between cells, Enter/Space to expand, F2/double-click to edit, and Escape to cancel. Enter saves a cell draft; Shift+Enter inserts a newline; Tab moves to the next cell.
-- Empty strings and SQL NULL are distinct. Use **Set NULL** in row details for NULL. JSON input is validated before an edit is queued.
+- The data grid works like TablePlus: click selects a cell, Shift+click or drag selects a block, Cmd/Ctrl+click picks whole rows. Arrows move, Shift+arrows extend, Cmd/Ctrl+arrows jump to the first/last row or column; Cmd/Ctrl+Left/Right in a table changes page.
+- Cmd/Ctrl+C copies one cell's value, or a block as tab-separated text; Cmd/Ctrl+V pastes from the selection's top-left (one copied value fills the whole selection; the text `NULL` pastes NULL).
+- Enter or F2/double-click edits a cell; Space opens the row sidebar, a form with every field (NULL and Copy per field); Cmd/Ctrl+Enter opens Quick Look for the whole value (JSON pretty/minify); Alt+Enter offers NULL, empty string or DEFAULT. Enter saves a cell draft; Shift+Enter inserts a newline; Tab moves to the next cell.
+- Right-click a cell for Quick Look, Set Value, Quick Filter, Copy Rows As (plain text, JSON, CSV, Markdown, INSERT…), paste, add, duplicate or delete. Right-click a column header to sort, filter with the column, hide it or show all columns. Clicking a header sorts descending, ascending, then off.
+- The bottom bar holds **+ Row**, **Filters**, **Columns** (Alt+Cmd/Ctrl+F; hidden columns stay for the tab), the row sidebar, pending-change actions and the pager. Double-click the empty area below the rows to add one. In SQL results, Space expands a row below it.
+- Empty strings and SQL NULL are distinct. JSON input is validated before an edit is queued.
 - Row edits are pending until **Save**. **Discard** restores the loaded snapshot. Refresh, sort, paging and filter application require pending changes to be saved or discarded first. Failed saves keep the draft.
 - A new row uses database defaults for omitted fields. Duplicate rows omit default-generated fields. Deleting an unsaved new row cancels its insertion.
 - SQL drafts, tab names and the active SQL tab are stored locally per connection and database. Reopen a closed SQL tab with Shift+Cmd/Ctrl+T during the current session. Query results and pending database edits are not restored after quitting; the app guards closing with pending work.
-- Page search searches only loaded table rows, including nested JSON. Database filters execute SQL against the table; editing a filter draft does not change the filters used by refresh until **Apply filters**.
+- Cmd/Ctrl+F depends on where you are: in a table it opens the filter bar with *Any column · contains* ready to type; in Structure it searches columns; in the SQL editor it opens find (Alt+Cmd/Ctrl+F: find and replace, with match case, whole word and regex); in SQL results it searches the loaded rows. Filters run SQL against the table: Return applies one row, **Apply All** (Cmd/Ctrl+Enter) applies every ticked row with AND (Shift: OR), Cmd/Ctrl+I / Shift+Cmd/Ctrl+I add and remove rows, Cmd/Ctrl+B ticks a row, Escape clears the value, then hides the bar.
 - Multiple SQL result sets remain accessible even when the first statement returns no rows. Result search, expandable rows, CSV/JSON downloads, and a numeric bar chart are available. Charts display the first 50 numeric values with a zero baseline; NULL values are omitted.
 - Query execution is tied to its original tab. **Stop** requests PostgreSQL cancellation. Operations on a shared PostgreSQL session are serialized to keep transactions from interleaving. SQL statements have a two-minute server timeout.
 - Favorites are scoped by connection and database and preserve the exact SQL text. Opening a favorite restores its database context before opening the draft. **Folder & keywords…** in a favorite's menu makes it searchable from Favorites and Go to anything.
@@ -110,11 +113,14 @@ Use **Cmd** on macOS and **Ctrl** elsewhere. Commands and shortcuts are also ava
 | Cmd/Ctrl+Enter / Shift+Cmd/Ctrl+Enter | Run current statement / all SQL; apply AND / OR filters in Data |
 | Cmd/Ctrl+. | Cancel current query |
 | Cmd/Ctrl+S | Save row/structure edits, or save SQL to Favorites |
-| Cmd/Ctrl+F / Shift+Cmd/Ctrl+F | Search visible data / edit database filters |
+| Cmd/Ctrl+F | Filter rows (Data), search columns (Structure), find in SQL, search results |
+| Alt+Cmd/Ctrl+F | Columns to show (Data) / find and replace (SQL) |
 | Cmd/Ctrl+R | Refresh table or structure |
 | Cmd/Ctrl+L / Alt+Cmd/Ctrl+L | Focus SQL / format SQL |
-| Shift+Cmd/Ctrl+L | Collapse expanded rows |
-| Shift+Cmd/Ctrl+N | Add row |
+| Shift+Cmd/Ctrl+L | Collapse expanded result rows |
+| Cmd/Ctrl+I / Cmd/Ctrl+D | Add row / duplicate selected rows |
+| Space / Cmd/Ctrl+Enter / Alt+Enter | Row sidebar / Quick Look / Set Value (Data grid) |
+| Cmd/Ctrl+Left / Right | Previous / next page |
 | Cmd/Ctrl+Z (Data) | Undo the last pending edit |
 | Shift+Cmd/Ctrl+P | Preview SQL for pending edits |
 | Shift+click a column header | Add a sort key |

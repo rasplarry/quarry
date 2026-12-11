@@ -83,7 +83,7 @@ body.sidebar-collapsed .app-shell { grid-template-columns: var(--rail-width) min
 .tool-button, .primary-button, .danger-button { height: 32px; padding: 0 11px; box-shadow: 0 1px 2px #19324405; }
 .tool-button { border-color: var(--line-strong); background: var(--panel); }
 .tool-button:hover:not(:disabled) { border-color: #b7c6ce; background: #f7fafb; }
-.tool-button.active, .icon-button.active, .grid-tools .active { color: var(--accent-strong); background: var(--accent-soft); border-color: #b9dfcf; }
+.tool-button.active, .icon-button.active { color: var(--accent-strong); background: var(--accent-soft); border-color: #b9dfcf; }
 .primary-button { background: var(--accent); border-color: var(--accent); color: white; }
 .primary-button:hover:not(:disabled) { background: var(--accent-strong); border-color: var(--accent-strong); }
 .tool-button:disabled, .primary-button:disabled, .danger-button:disabled { opacity: 1; background: #f4f6f8; border-color: #e9edf0; color: #8995a1; box-shadow: none; }
@@ -122,15 +122,10 @@ input[type="checkbox"] { accent-color: var(--accent); }
 .data-topline strong { font-size: 18px; line-height: 1.25; font-weight: 650; letter-spacing: -.35px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #tableSubtitle { margin: 0; font-size: 11px; }
 .elapsed-pill { padding: 0 4px; border: 0; background: transparent; border-radius: 0; font-family: var(--mono); font-size: 11px; color: var(--muted); }
-.grid-tools { padding: 9px 18px; gap: 8px; background: white; }
-.grid-tools .tool-button { height: 30px; }
-.grid-hint { font-size: 11px; color: var(--muted); }
 .filter-bar { padding: 12px 18px; background: var(--panel-2); }
 .data-footer { padding: 9px 18px; min-height: 51px; background: white; font-size: 11px; }
 #pageInfo { font-variant-numeric: tabular-nums; }
 #pendingStatus { margin-right: 8px; font-size: 11px; }
-.pager-actions { gap: 8px; }
-.pager-actions .tool-button, .pager-actions .primary-button { min-width: 65px; }
 
 /* Tables stay dense enough for real data, without competing with the chrome. */
 th, td { height: 36px; padding: 8px 12px; border-bottom-color: var(--line); border-right-color: #edf1f4; }
@@ -231,7 +226,6 @@ dialog::backdrop { background: #142b4159; backdrop-filter: blur(3px); }
   .toolbar { padding-inline: 14px; gap: 12px; }
   .toolbar-actions .button-label { display: none; }
   .toolbar-actions #runAllButton .button-label { display: inline; }
-  .grid-hint { display: none; }
   .row-detail-field { grid-template-columns: minmax(70px, 100px) minmax(0, 1fr); gap: 7px 12px; }
   .row-detail-label { padding-top: 5px; }
   .row-detail-actions { grid-row: 1; grid-column: 2; justify-content: flex-end; }
@@ -246,12 +240,9 @@ dialog::backdrop { background: #142b4159; backdrop-filter: blur(3px); }
   .data-topline { padding: 12px 16px; flex-wrap: wrap; }
   .table-actions { margin-left: auto; }
   .data-topline strong { font-size: 16px; }
-  .grid-tools { padding-inline: 14px; gap: 6px; }
-  .grid-tools .tool-button { padding-inline: 8px; }
   .results-header { padding: 7px 12px; flex-wrap: wrap; }
   .result-actions { margin-left: auto; }
   .data-footer { padding-inline: 12px; }
-  .pager-actions .tool-button, .pager-actions .primary-button { min-width: 0; }
   .segmented button { min-width: 0; padding-inline: 10px; }
 }
 @media (max-width: 700px) {
@@ -268,10 +259,8 @@ dialog::backdrop { background: #142b4159; backdrop-filter: blur(3px); }
   .data-topline { padding: 12px; }
   .table-actions { margin-left: 0; flex: 1; }
   .search-wrap.inline { min-width: 110px; flex: 1; }
-  .grid-tools { padding: 8px; }
   .data-footer { padding: 8px; }
   #pendingStatus { margin-left: 0; margin-right: 0; }
-  .pager-actions { width: 100%; justify-content: flex-end; }
   .row-detail-panel { padding: 14px; }
   .row-detail-field { grid-template-columns: minmax(0, 1fr); }
   .row-detail-label { grid-column: 1; grid-row: 1; }
